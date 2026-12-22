@@ -334,9 +334,8 @@ fn string_gmatch_iter(vm: &mut Vm, upvalues: &[GcValue]) -> VmResult<NativeOutco
     };
     let s = vm.heap.get_string(s_id).to_vec();
     let p = vm.heap.get_string(p_id).to_vec();
-    let pos = match vm.heap.get_table(st_id).raw_get(GcValue::Int(1)) {
-        GcValue::Int(v) => v,
-        _ => return Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+    let GcValue::Int(pos) = vm.heap.get_table(st_id).raw_get(GcValue::Int(1)) else {
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
     };
     let last_end = match vm.heap.get_table(st_id).raw_get(GcValue::Int(2)) {
         GcValue::Int(v) => v,
