@@ -1,0 +1,14 @@
+[package]
+name = "lua"
+version = "0.1.0"
+description = "Pure-Fero sandboxed Lua 5.4 bytecode VM with coroutines, metatables, GC, and game-modding host bindings"
+license = "MIT"
+repository = "https://github.com/fero-crates/lua"
+authors = ["Fero Contributors"]
+categories = ["game-development", "compilers", "scripting"]
+keywords = ["lua", "scripting", "vm", "modding", "sandbox"]
+
+[dependencies]
+
+[doc]
+all-features = true

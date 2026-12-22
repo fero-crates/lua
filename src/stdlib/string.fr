@@ -1,0 +1,1748 @@
+//! Full Lua 5.4 `string` standard library (`byte`, `char`, `find`, `format`,
+//! `gmatch`, `gsub`, `len`, `lower`, `match`, `pack`, `packsize`, `rep`,
+//! `reverse`, `sub`, `unpack`, `upper`) plus string metatable (`__index = string`).
+
+use crate::{
+    error::LuaResult,
+    pattern::{
+        CaptureVal, SmallBytes, expand_replacement, find_pattern, gsub_string_into, match_anchored,
+    },
+    stdlib::{
+        check_bytes, check_float, check_int, resolve_pos, set_table_builtin, set_table_field,
+    },
+    value::{BuiltinId, GcValue},
+    vm::{NativeOutcome, Vm, VmError, VmResult, format_lua_float},
+};
+
+pub(crate) fn install(vm: &mut Vm) -> LuaResult<()> {
+    let tbl = vm.heap.alloc_table(0, 24)?;
+    let fns = [
+        ("byte", BuiltinId::StringByte),
+        ("char", BuiltinId::StringChar),
+        ("find", BuiltinId::StringFind),
+        ("format", BuiltinId::StringFormat),
+        ("gmatch", BuiltinId::StringGmatch),
+        ("gsub", BuiltinId::StringGsub),
+        ("len", BuiltinId::StringLen),
+        ("lower", BuiltinId::StringLower),
+        ("match", BuiltinId::StringMatch),
+        ("pack", BuiltinId::StringPack),
+        ("packsize", BuiltinId::StringPackSize),
+        ("rep", BuiltinId::StringRep),
+        ("reverse", BuiltinId::StringReverse),
+        ("sub", BuiltinId::StringSub),
+        ("unpack", BuiltinId::StringUnpack),
+        ("upper", BuiltinId::StringUpper),
+    ];
+    for (name, id) in fns {
+        set_table_builtin(vm, tbl, name, id)?;
+    }
+
+    let g = vm.globals;
+    set_table_field(vm, g, "string", GcValue::Table(tbl))?;
+
+    // Set default string metatable `{ __index = string }`
+    let mt = vm.heap.alloc_table(0, 4)?;
+    set_table_field(vm, mt, "__index", GcValue::Table(tbl))?;
+    vm.type_mts.string_mt = Some(mt);
+    Ok(())
+}
+
+pub(crate) fn call(
+    vm: &mut Vm,
+    id: BuiltinId,
+    upvalues: &[GcValue],
+    args: &[GcValue],
+) -> VmResult<NativeOutcome> {
+    match id {
+        BuiltinId::StringLen => {
+            let s = check_bytes(vm, args, 0, "len")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Int(s.len() as i64)]))
+        }
+        BuiltinId::StringLower => {
+            let mut s = check_bytes(vm, args, 0, "lower")?;
+            for b in s.iter_mut() {
+                *b = b.to_ascii_lowercase();
+            }
+            let sid = vm.heap.alloc_string(s).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::StringUpper => {
+            let mut s = check_bytes(vm, args, 0, "upper")?;
+            for b in s.iter_mut() {
+                *b = b.to_ascii_uppercase();
+            }
+            let sid = vm.heap.alloc_string(s).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::StringReverse => {
+            let mut s = check_bytes(vm, args, 0, "reverse")?;
+            s.reverse();
+            let sid = vm.heap.alloc_string(s).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::StringSub => {
+            let s = check_bytes(vm, args, 0, "sub")?;
+            let i = resolve_pos(check_int(vm, args, 1, "sub")?, s.len()).max(1);
+            let j = if args.len() >= 3 && !args[2].is_nil() {
+                resolve_pos(check_int(vm, args, 2, "sub")?, s.len()).min(s.len() as i64)
+            } else {
+                s.len() as i64
+            };
+            let out = if i <= j {
+                s[(i - 1) as usize..j as usize].to_vec()
+            } else {
+                Vec::new()
+            };
+            let sid = vm.heap.alloc_string(out).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::StringByte => {
+            let s = check_bytes(vm, args, 0, "byte")?;
+            let raw_i = if args.len() >= 2 && !args[1].is_nil() {
+                check_int(vm, args, 1, "byte")?
+            } else {
+                1
+            };
+            let posi = resolve_pos(raw_i, s.len());
+            let raw_j = if args.len() >= 3 && !args[2].is_nil() {
+                check_int(vm, args, 2, "byte")?
+            } else {
+                posi
+            };
+            let posj = resolve_pos(raw_j, s.len()).min(s.len() as i64);
+            let start = posi.max(1);
+            if start > posj {
+                return Ok(NativeOutcome::Return(Vec::new()));
+            }
+            let mut out = Vec::with_capacity((posj - start + 1) as usize);
+            for idx in (start - 1) as usize..posj as usize {
+                out.push(GcValue::Int(s[idx] as i64));
+            }
+            Ok(NativeOutcome::Return(out))
+        }
+        BuiltinId::StringChar => {
+            let mut out = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                let c = check_int(vm, args, i, "char")?;
+                if !(0..=255).contains(&c) {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #{} to 'char' (value out of range)",
+                        i + 1
+                    ),
+                    ));
+                }
+                out.push(c as u8);
+            }
+            let sid = vm.heap.alloc_string(out).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::StringRep => {
+            let s = check_bytes(vm, args, 0, "rep")?;
+            let n = check_int(vm, args, 1, "rep")?;
+            let sep = if args.len() >= 3 && !args[2].is_nil() {
+                check_bytes(vm, args, 2, "rep")?
+            } else {
+                Vec::new()
+            };
+            if n <= 0 {
+                let sid = vm
+                    .heap
+                    .alloc_string(Vec::new())
+                    .map_err(VmError::from_lua_error)?;
+                return Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]));
+            }
+            let nu = n as usize;
+            let total = s
+                .len()
+                .saturating_mul(nu)
+                .saturating_add(sep.len().saturating_mul(nu - 1));
+            if total > 64 * 1024 * 1024 {
+                return Err(VmError::runtime("resulting string too large".to_string()));
+            }
+            vm.heap
+                .check_memory(total + 48)
+                .map_err(VmError::from_lua_error)?;
+            let mut out = Vec::with_capacity(total);
+            for i in 0..nu {
+                if i > 0 && !sep.is_empty() {
+                    out.extend_from_slice(&sep);
+                }
+                out.extend_from_slice(&s);
+            }
+            let sid = vm.heap.alloc_string(out).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::StringFind => string_find(vm, args),
+        BuiltinId::StringMatch => string_match(vm, args),
+        BuiltinId::StringGmatch => string_gmatch(vm, args),
+        BuiltinId::StringGmatchIter => string_gmatch_iter(vm, upvalues),
+        BuiltinId::StringGsub => string_gsub(vm, args),
+        BuiltinId::StringFormat => string_format(vm, args),
+        BuiltinId::StringPack => string_pack(vm, args),
+        BuiltinId::StringPackSize => string_packsize(vm, args),
+        BuiltinId::StringUnpack => string_unpack(vm, args),
+        _ => unreachable!(),
+    }
+}
+
+fn push_captures(
+    vm: &mut Vm,
+    src: &[u8],
+    start: usize,
+    end: usize,
+    caps: &[CaptureVal],
+) -> VmResult<Vec<GcValue>> {
+    if caps.is_empty() {
+        let sid = vm
+            .heap
+            .alloc_string(src[start..end].to_vec())
+            .map_err(VmError::from_lua_error)?;
+        return Ok(vec![GcValue::Str(sid)]);
+    }
+    let mut out = Vec::with_capacity(caps.len());
+    for cap in caps {
+        match *cap {
+            CaptureVal::Slice(a, b) => {
+                let sid = vm
+                    .heap
+                    .alloc_string(src[a..b].to_vec())
+                    .map_err(VmError::from_lua_error)?;
+                out.push(GcValue::Str(sid));
+            }
+            CaptureVal::Position(p) => out.push(GcValue::Int(p as i64)),
+        }
+    }
+    Ok(out)
+}
+
+fn string_find(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let s = check_bytes(vm, args, 0, "find")?;
+    let p = check_bytes(vm, args, 1, "find")?;
+    let raw_init = if args.len() >= 3 && !args[2].is_nil() {
+        check_int(vm, args, 2, "find")?
+    } else {
+        1
+    };
+    let init_pos = resolve_pos(raw_init, s.len());
+    let init = if init_pos < 1 {
+        0usize
+    } else if init_pos > (s.len() as i64) + 1 {
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+    } else {
+        (init_pos - 1) as usize
+    };
+    let plain = args.get(3).copied().unwrap_or(GcValue::Nil).is_truthy();
+
+    if plain || no_specials(&p) {
+        if let Some(rel) = find_plain(&s[init..], &p) {
+            let start = init + rel + 1;
+            let end = init + rel + p.len();
+            return Ok(NativeOutcome::Return(
+                vec![
+                GcValue::Int(start as i64),
+                GcValue::Int(end as i64),
+            ],
+            ));
+        }
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+    }
+
+    match find_pattern(&s, &p, init) {
+        Ok(Some(m)) => {
+            let mut out = vec![
+                GcValue::Int((m.start + 1) as i64),
+                GcValue::Int(m.end as i64),
+            ];
+            if !m.captures.is_empty() {
+                let cap_vals = push_captures(vm, &s, m.start, m.end, &m.captures)?;
+                out.extend(cap_vals);
+            }
+            Ok(NativeOutcome::Return(out))
+        }
+        Ok(None) => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+        Err(e) => Err(VmError::runtime(e)),
+    }
+}
+
+fn string_match(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let s = check_bytes(vm, args, 0, "match")?;
+    let p = check_bytes(vm, args, 1, "match")?;
+    let raw_init = if args.len() >= 3 && !args[2].is_nil() {
+        check_int(vm, args, 2, "match")?
+    } else {
+        1
+    };
+    let init_pos = resolve_pos(raw_init, s.len());
+    let init = if init_pos < 1 {
+        0usize
+    } else if init_pos > (s.len() as i64) + 1 {
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+    } else {
+        (init_pos - 1) as usize
+    };
+
+    match find_pattern(&s, &p, init) {
+        Ok(Some(m)) => {
+            let vals = push_captures(vm, &s, m.start, m.end, &m.captures)?;
+            Ok(NativeOutcome::Return(vals))
+        }
+        Ok(None) => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+        Err(e) => Err(VmError::runtime(e)),
+    }
+}
+
+fn string_gmatch(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let s = check_bytes(vm, args, 0, "gmatch")?;
+    let p = check_bytes(vm, args, 1, "gmatch")?;
+    let raw_init = if args.len() >= 3 && !args[2].is_nil() {
+        check_int(vm, args, 2, "gmatch")?
+    } else {
+        1
+    };
+    let init_pos = resolve_pos(raw_init, s.len());
+    let init = if init_pos < 1 { 0i64 } else { init_pos - 1 };
+
+    let s_id = vm.heap.alloc_string(s).map_err(VmError::from_lua_error)?;
+    let p_id = vm.heap.alloc_string(p).map_err(VmError::from_lua_error)?;
+    // State table holds mutable cursor `{ pos, last_end }` so each call updates cleanly
+    let state_tbl = vm.heap.alloc_table(2, 0).map_err(VmError::from_lua_error)?;
+    let _ = vm
+        .heap
+        .get_table_mut(state_tbl)
+        .raw_set(GcValue::Int(1), GcValue::Int(init));
+    let _ = vm
+        .heap
+        .get_table_mut(state_tbl)
+        .raw_set(GcValue::Int(2), GcValue::Int(-1));
+
+    let iter_fn = vm
+        .alloc_builtin_closure(
+            BuiltinId::StringGmatchIter,
+            vec![GcValue::Str(s_id), GcValue::Str(p_id), GcValue::Table(state_tbl)],
+        )
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Func(iter_fn)]))
+}
+
+fn string_gmatch_iter(vm: &mut Vm, upvalues: &[GcValue]) -> VmResult<NativeOutcome> {
+    let (GcValue::Str(s_id), GcValue::Str(p_id), GcValue::Table(st_id)) =
+        (upvalues[0], upvalues[1], upvalues[2])
+    else {
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+    };
+    let s = vm.heap.get_string(s_id).to_vec();
+    let p = vm.heap.get_string(p_id).to_vec();
+    let pos = match vm.heap.get_table(st_id).raw_get(GcValue::Int(1)) {
+        GcValue::Int(v) => v,
+        _ => return Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+    };
+    let last_end = match vm.heap.get_table(st_id).raw_get(GcValue::Int(2)) {
+        GcValue::Int(v) => v,
+        _ => -1,
+    };
+
+    let mut cur = pos;
+    while cur <= s.len() as i64 {
+        let cu = cur as usize;
+        if let Some(m) = match_anchored(&s, &p, cu, 0).map_err(VmError::runtime)? {
+            if m.end == cu && (m.end as i64) == last_end {
+                cur += 1;
+                continue;
+            }
+            let _ = vm
+                .heap
+                .get_table_mut(st_id)
+                .raw_set(GcValue::Int(1), GcValue::Int(m.end as i64));
+            let _ = vm
+                .heap
+                .get_table_mut(st_id)
+                .raw_set(GcValue::Int(2), GcValue::Int(m.end as i64));
+            let vals = push_captures(vm, &s, m.start, m.end, &m.captures)?;
+            return Ok(NativeOutcome::Return(vals));
+        }
+        cur += 1;
+    }
+
+    let _ = vm
+        .heap
+        .get_table_mut(st_id)
+        .raw_set(GcValue::Int(1), GcValue::Int((s.len() as i64) + 1));
+    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+}
+
+fn string_gsub(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    // Fast path: all 3 args are interned strings (zero input copies, zero backtrack allocs!)
+    if args.len() >= 3 {
+        if let (GcValue::Str(s_id), GcValue::Str(p_id), GcValue::Str(r_id)) =
+            (args[0], args[1], args[2])
+        {
+            let max_s = if args.len() >= 4 && !matches!(args[3], GcValue::Nil) {
+                let m = check_int(vm, args, 3, "gsub")?;
+                if m > 0 { m as usize } else { 0 }
+            } else {
+                usize::MAX
+            };
+            let mut out = SmallBytes::new();
+            let count = {
+                let s = vm.heap.get_string(s_id);
+                let p = vm.heap.get_string(p_id);
+                let r = vm.heap.get_string(r_id);
+                let lim = if max_s == usize::MAX {
+                    s.len() + 1
+                } else {
+                    max_s
+                };
+                gsub_string_into(s, p, r, lim, &mut out).map_err(VmError::runtime)?
+            };
+            let sid = vm
+                .heap
+                .alloc_bytes(out.as_slice())
+                .map_err(VmError::from_lua_error)?;
+            return Ok(NativeOutcome::Return2(
+                GcValue::Str(sid),
+                GcValue::Int(count as i64),
+            ));
+        }
+    }
+
+    let s = check_bytes(vm, args, 0, "gsub")?;
+    let p = check_bytes(vm, args, 1, "gsub")?;
+    let Some(&repl) = args.get(2) else {
+        return Err(VmError::runtime(
+            "bad argument #3 to 'gsub' (string/function/table expected)".to_string(),
+        ));
+    };
+    if !matches!(
+        repl,
+        GcValue::Str(_) | GcValue::Int(_) | GcValue::Float(_) | GcValue::Table(_) | GcValue::Func(_)
+    ) {
+        return Err(VmError::runtime(
+            format!(
+            "bad argument #3 to 'gsub' (string/function/table expected, got {})",
+            repl.type_name()
+        ),
+        ));
+    }
+    let max_s = if args.len() >= 4 && !args[3].is_nil() {
+        check_int(vm, args, 3, "gsub")?.max(0) as usize
+    } else {
+        s.len() + 1
+    };
+
+    let anchor = !p.is_empty() && p[0] == b'^';
+    let pat_start = if anchor { 1 } else { 0 };
+    let mut out = Vec::with_capacity(s.len());
+    let mut src_pos = 0usize;
+    let mut last_match_end: Option<usize> = None;
+    let mut count = 0usize;
+
+    while count < max_s {
+        let matched = match_anchored(&s, &p, src_pos, pat_start).map_err(VmError::runtime)?;
+        if let Some(m) = matched {
+            if last_match_end != Some(m.end) {
+                count += 1;
+                last_match_end = Some(m.end);
+                apply_gsub_repl(vm, &s, &m, repl, &mut out)?;
+                src_pos = m.end;
+                if anchor {
+                    break;
+                }
+                if src_pos > s.len() {
+                    break;
+                }
+                continue;
+            }
+        }
+        if src_pos < s.len() {
+            out.push(s[src_pos]);
+            src_pos += 1;
+        } else {
+            break;
+        }
+        if anchor {
+            break;
+        }
+    }
+    if src_pos < s.len() {
+        out.extend_from_slice(&s[src_pos..]);
+    }
+    let sid = vm.heap.alloc_string(out).map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(
+        vec![
+        GcValue::Str(sid),
+        GcValue::Int(count as i64),
+    ],
+    ))
+}
+
+fn apply_gsub_repl(
+    vm: &mut Vm,
+    src: &[u8],
+    m: &crate::pattern::MatchResult,
+    repl: GcValue,
+    out: &mut Vec<u8>,
+) -> VmResult<()> {
+    match repl {
+        GcValue::Str(_) | GcValue::Int(_) | GcValue::Float(_) => {
+            let tmpl = vm.primitive_to_bytes(repl);
+            expand_replacement(src, m, &tmpl, out).map_err(VmError::runtime)?;
+        }
+        GcValue::Table(_) => {
+            let key = if m.captures.is_empty() {
+                let sid = vm
+                    .heap
+                    .alloc_string(src[m.start..m.end].to_vec())
+                    .map_err(VmError::from_lua_error)?;
+                GcValue::Str(sid)
+            } else {
+                match m.captures[0] {
+                    CaptureVal::Slice(a, b) => {
+                        let sid = vm
+                            .heap
+                            .alloc_string(src[a..b].to_vec())
+                            .map_err(VmError::from_lua_error)?;
+                        GcValue::Str(sid)
+                    }
+                    CaptureVal::Position(p) => GcValue::Int(p as i64),
+                }
+            };
+            let val = vm.get_index(repl, key)?;
+            append_gsub_result(vm, src, m, val, out)?;
+        }
+        GcValue::Func(_) => {
+            let call_args = push_captures(vm, src, m.start, m.end, &m.captures)?;
+            let rets = vm.call_value(repl, &call_args)?;
+            let val = rets.first().copied().unwrap_or(GcValue::Nil);
+            append_gsub_result(vm, src, m, val, out)?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn append_gsub_result(
+    vm: &Vm,
+    src: &[u8],
+    m: &crate::pattern::MatchResult,
+    val: GcValue,
+    out: &mut Vec<u8>,
+) -> VmResult<()> {
+    if !val.is_truthy() {
+        out.extend_from_slice(&src[m.start..m.end]);
+    } else if matches!(val, GcValue::Str(_) | GcValue::Int(_) | GcValue::Float(_)) {
+        out.extend_from_slice(&vm.primitive_to_bytes(val));
+    } else {
+        return Err(VmError::runtime(
+            format!(
+            "invalid replacement value (a {})",
+            val.type_name()
+        ),
+        ));
+    }
+    Ok(())
+}
+
+fn no_specials(p: &[u8]) -> bool {
+    for &b in p {
+        if matches!(
+            b,
+            b'^' | b'$' | b'*' | b'+' | b'?' | b'.' | b'(' | b'[' | b'%' | b'-'
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_plain(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    for i in 0..=(haystack.len() - needle.len()) {
+        if &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// =============================================================================
+// Full Lua 5.4 `string.format`
+// =============================================================================
+
+struct FmtSpec {
+    left: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    zero: bool,
+    width: Option<usize>,
+    prec: Option<usize>,
+}
+
+fn string_format(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let fmt = check_bytes(vm, args, 0, "format")?;
+    let mut out = Vec::with_capacity(fmt.len());
+    let mut i = 0usize;
+    let mut arg_idx = 1usize;
+
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            return Err(VmError::runtime(
+                "invalid conversion '%' to 'format'".to_string(),
+            ));
+        }
+        if fmt[i] == b'%' {
+            out.push(b'%');
+            i += 1;
+            continue;
+        }
+
+        let spec_start = i - 1;
+        // Parse flags
+        let mut spec = FmtSpec {
+            left: false,
+            plus: false,
+            space: false,
+            alt: false,
+            zero: false,
+            width: None,
+            prec: None,
+        };
+        while i < fmt.len() {
+            match fmt[i] {
+                b'-' => spec.left = true,
+                b'+' => spec.plus = true,
+                b' ' => spec.space = true,
+                b'#' => spec.alt = true,
+                b'0' => spec.zero = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        // Parse width (max 2 digits per Lua 5.4 spec)
+        if i < fmt.len() && fmt[i].is_ascii_digit() {
+            let start_d = i;
+            let mut w = 0usize;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                w = w
+                    .saturating_mul(10)
+                    .saturating_add((fmt[i] - b'0') as usize);
+                i += 1;
+            }
+            if i - start_d > 2 {
+                if i - start_d > 20 {
+                    return Err(VmError::runtime("invalid format (too long)".to_string()));
+                }
+                return Err(VmError::runtime(
+                    "invalid conversion (width too wide)".to_string(),
+                ));
+            }
+            spec.width = Some(w);
+        }
+        // Parse precision (max 2 digits per Lua 5.4 spec)
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            let start_d = i;
+            let mut p = 0usize;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                p = p
+                    .saturating_mul(10)
+                    .saturating_add((fmt[i] - b'0') as usize);
+                i += 1;
+            }
+            if i - start_d > 2 {
+                if i - start_d > 20 {
+                    return Err(VmError::runtime("invalid format (too long)".to_string()));
+                }
+                return Err(VmError::runtime(
+                    "invalid conversion (precision too long)".to_string(),
+                ));
+            }
+            spec.prec = Some(p);
+        }
+        if i - spec_start > 32 {
+            return Err(VmError::runtime("invalid format (too long)".to_string()));
+        }
+        if i >= fmt.len() {
+            return Err(VmError::runtime("invalid conversion".to_string()));
+        }
+        let conv = fmt[i];
+        i += 1;
+
+        // Validate allowed flags/precision per Lua 5.4 spec before checking arguments
+        match conv {
+            b'c' => {
+                if spec.plus || spec.space || spec.alt || spec.zero || spec.prec.is_some() {
+                    return Err(VmError::runtime(
+                        "invalid conversion to 'format'".to_string(),
+                    ));
+                }
+            }
+            b's' => {
+                if spec.plus || spec.space || spec.alt || spec.zero {
+                    return Err(VmError::runtime(
+                        "invalid conversion to 'format'".to_string(),
+                    ));
+                }
+            }
+            b'p' => {
+                if spec.plus || spec.space || spec.alt || spec.zero || spec.prec.is_some() {
+                    return Err(VmError::runtime(
+                        "invalid conversion to 'format'".to_string(),
+                    ));
+                }
+            }
+            b'd' | b'i' => {
+                if spec.alt {
+                    return Err(VmError::runtime(
+                        "invalid conversion to 'format'".to_string(),
+                    ));
+                }
+            }
+            b'u' => {
+                if spec.plus || spec.space || spec.alt {
+                    return Err(VmError::runtime(
+                        "invalid conversion to 'format'".to_string(),
+                    ));
+                }
+            }
+            b'o' | b'x' | b'X' => {
+                if spec.plus || spec.space {
+                    return Err(VmError::runtime(
+                        "invalid conversion to 'format'".to_string(),
+                    ));
+                }
+            }
+            b'f' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' | b'q' => {}
+            _ => {
+                return Err(VmError::runtime(
+                    format!(
+                    "invalid conversion '%{}' to 'format'",
+                    conv as char
+                ),
+                ));
+            }
+        }
+
+        if arg_idx >= args.len() {
+            return Err(VmError::runtime(
+                format!(
+                "bad argument #{} to 'format' (no value)",
+                arg_idx + 1
+            ),
+            ));
+        }
+
+        match conv {
+            b'c' => {
+                let n = check_int(vm, args, arg_idx, "format")?;
+                let bytes = vec![(n & 0xFF) as u8];
+                write_padded_bytes(&mut out, &bytes, spec.width, spec.left, b' ');
+            }
+            b'd' | b'i' => {
+                let n = check_int(vm, args, arg_idx, "format")?;
+                let neg = n < 0;
+                let mag: u64 = if neg {
+                    (0i64.wrapping_sub(n)) as u64
+                } else {
+                    n as u64
+                };
+                let prefix = if neg {
+                    "-"
+                } else if spec.plus {
+                    "+"
+                } else if spec.space {
+                    " "
+                } else {
+                    ""
+                };
+                let digits = if mag == 0 && spec.prec == Some(0) {
+                    String::new()
+                } else {
+                    format!("{}", mag)
+                };
+                write_formatted_num(&mut out, prefix, &digits, &spec);
+            }
+            b'u' | b'o' | b'x' | b'X' => {
+                let n = check_int(vm, args, arg_idx, "format")? as u64;
+                let (prefix, digits) = if n == 0 && spec.prec == Some(0) {
+                    let pfx = if conv == b'o' && spec.alt { "0" } else { "" };
+                    (pfx, String::new())
+                } else {
+                    match conv {
+                        b'u' => ("", format!("{}", n)),
+                        b'o' => {
+                            let d = format!("{:o}", n);
+                            let pfx = if spec.alt && !d.starts_with('0') {
+                                "0"
+                            } else {
+                                ""
+                            };
+                            (pfx, d)
+                        }
+                        b'x' => {
+                            let pfx = if spec.alt && n != 0 { "0x" } else { "" };
+                            (pfx, format!("{:x}", n))
+                        }
+                        b'X' => {
+                            let pfx = if spec.alt && n != 0 { "0X" } else { "" };
+                            (pfx, format!("{:X}", n))
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+                write_formatted_num(&mut out, prefix, &digits, &spec);
+            }
+            b'f' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                let f = check_float(vm, args, arg_idx, "format")?;
+                let formatted = format_float_spec(f, conv, &spec);
+                out.extend_from_slice(formatted.as_bytes());
+            }
+            b's' => {
+                let mut bytes = vm.tostring_value(args[arg_idx])?;
+                let has_modifiers = spec.left
+                    || spec.plus
+                    || spec.space
+                    || spec.alt
+                    || spec.zero
+                    || spec.width.is_some()
+                    || spec.prec.is_some();
+                if has_modifiers && bytes.contains(&0) {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #{} to 'format' (string contains zeros)",
+                        arg_idx + 1
+                    ),
+                    ));
+                }
+                if let Some(p) = spec.prec {
+                    if bytes.len() > p {
+                        bytes.truncate(p);
+                    }
+                }
+                write_padded_bytes(&mut out, &bytes, spec.width, spec.left, b' ');
+            }
+            b'q' => {
+                if spec.left
+                    || spec.plus
+                    || spec.space
+                    || spec.alt
+                    || spec.zero
+                    || spec.width.is_some()
+                    || spec.prec.is_some()
+                {
+                    return Err(VmError::runtime(
+                        "specifier '%q' cannot have modifiers".to_string(),
+                    ));
+                }
+                format_quoted(vm, args[arg_idx], &mut out)?;
+            }
+            b'p' => {
+                let s = match args[arg_idx] {
+                    GcValue::Table(id)
+                    | GcValue::Func(id)
+                    | GcValue::Thread(id)
+                    | GcValue::UserData(id)
+                    | GcValue::Str(id) => format!("0x{:08x}", id),
+                    _ => "(null)".to_string(),
+                };
+                write_padded_bytes(&mut out, s.as_bytes(), spec.width, spec.left, b' ');
+            }
+            _ => {
+                return Err(VmError::runtime(
+                    format!(
+                    "invalid conversion '%{}' to 'format'",
+                    conv as char
+                ),
+                ));
+            }
+        }
+        arg_idx += 1;
+    }
+
+    let sid = vm.heap.alloc_string(out).map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+}
+
+fn write_padded_bytes(out: &mut Vec<u8>, bytes: &[u8], width: Option<usize>, left: bool, pad: u8) {
+    let w = width.unwrap_or(0);
+    if bytes.len() >= w {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    let extra = w - bytes.len();
+    if left {
+        out.extend_from_slice(bytes);
+        for _ in 0..extra {
+            out.push(b' ');
+        }
+    } else {
+        for _ in 0..extra {
+            out.push(pad);
+        }
+        out.extend_from_slice(bytes);
+    }
+}
+
+fn write_formatted_num(out: &mut Vec<u8>, prefix: &str, digits: &str, spec: &FmtSpec) {
+    let mut body = String::new();
+    if let Some(prec) = spec.prec {
+        if digits.len() < prec {
+            for _ in 0..(prec - digits.len()) {
+                body.push('0');
+            }
+        }
+    }
+    body.push_str(digits);
+    let total = prefix.len() + body.len();
+    let w = spec.width.unwrap_or(0);
+    if total >= w {
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(body.as_bytes());
+        return;
+    }
+    let pad = w - total;
+    if spec.left {
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(body.as_bytes());
+        for _ in 0..pad {
+            out.push(b' ');
+        }
+    } else if spec.zero && spec.prec.is_none() {
+        out.extend_from_slice(prefix.as_bytes());
+        for _ in 0..pad {
+            out.push(b'0');
+        }
+        out.extend_from_slice(body.as_bytes());
+    } else {
+        for _ in 0..pad {
+            out.push(b' ');
+        }
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(body.as_bytes());
+    }
+}
+
+fn format_float_spec(f: f64, conv: u8, spec: &FmtSpec) -> String {
+    let upper = matches!(conv, b'F' | b'E' | b'G' | b'A');
+    let neg = f.is_sign_negative() && !f.is_nan();
+    let sign = if neg {
+        "-"
+    } else if spec.plus {
+        "+"
+    } else if spec.space {
+        " "
+    } else {
+        ""
+    };
+
+    if f.is_nan() || f.is_infinite() {
+        let word = if f.is_nan() {
+            if upper { "NAN" } else { "nan" }
+        } else if upper {
+            "INF"
+        } else {
+            "inf"
+        };
+        let combined = format!("{}{}", sign, word);
+        let mut buf = Vec::new();
+        write_padded_bytes(&mut buf, combined.as_bytes(), spec.width, spec.left, b' ');
+        return String::from_utf8(buf).unwrap_or(combined);
+    }
+
+    let abs_f = f.abs();
+    let raw_body = match conv {
+        b'f' | b'F' => {
+            let p = spec.prec.unwrap_or(6);
+            let mut s = format!("{:.*}", p, abs_f);
+            if p == 0 && spec.alt && !s.contains('.') {
+                s.push('.');
+            }
+            s
+        }
+        b'e' | b'E' => {
+            let p = spec.prec.unwrap_or(6);
+            format_sci(abs_f, p, upper, spec.alt)
+        }
+        b'g' | b'G' => {
+            let p = spec.prec.unwrap_or(6).max(1);
+            format_general(abs_f, p, upper, spec.alt)
+        }
+        b'a' | b'A' => format_hex_float(abs_f, spec.prec, upper, spec.alt),
+        _ => unreachable!(),
+    };
+
+    let total = sign.len() + raw_body.len();
+    let w = spec.width.unwrap_or(0);
+    if total >= w {
+        return format!("{}{}", sign, raw_body);
+    }
+    let pad = w - total;
+    let mut out = String::with_capacity(w);
+    if spec.left {
+        out.push_str(sign);
+        out.push_str(&raw_body);
+        for _ in 0..pad {
+            out.push(' ');
+        }
+    } else if spec.zero {
+        out.push_str(sign);
+        for _ in 0..pad {
+            out.push('0');
+        }
+        out.push_str(&raw_body);
+    } else {
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        out.push_str(sign);
+        out.push_str(&raw_body);
+    }
+    out
+}
+
+fn format_sci(abs_f: f64, prec: usize, upper: bool, alt: bool) -> String {
+    let raw = if upper {
+        format!("{:.*E}", prec, abs_f)
+    } else {
+        format!("{:.*e}", prec, abs_f)
+    };
+    let sep = if upper { 'E' } else { 'e' };
+    let Some((mant, exp_str)) = raw.split_once(sep) else {
+        return raw;
+    };
+    let mut m = mant.to_string();
+    if prec == 0 && alt && !m.contains('.') {
+        m.push('.');
+    }
+    let exp_val: i32 = exp_str.parse().unwrap_or(0);
+    let esign = if exp_val < 0 { '-' } else { '+' };
+    format!("{}{}{}{:02}", m, sep, esign, exp_val.abs())
+}
+
+fn format_general(abs_f: f64, prec: usize, upper: bool, alt: bool) -> String {
+    if abs_f == 0.0 {
+        if alt {
+            if prec <= 1 {
+                return "0.".to_string();
+            }
+            return format!("{:.*}", prec - 1, 0.0);
+        }
+        return "0".to_string();
+    }
+    let sci = format_sci(abs_f, prec - 1, upper, alt);
+    let sep = if upper { 'E' } else { 'e' };
+    let exp_val: i32 = sci
+        .split_once(sep)
+        .and_then(|(_, e)| e.parse().ok())
+        .unwrap_or(0);
+    if exp_val < -4 || exp_val >= prec as i32 {
+        if alt {
+            return sci;
+        }
+        let Some((mant, exp_part)) = sci.split_once(sep) else {
+            return sci;
+        };
+        let trimmed = trim_trailing_zeros(mant);
+        format!("{}{}{}", trimmed, sep, exp_part)
+    } else {
+        let frac_digits = if (prec as i32) > exp_val + 1 {
+            (prec as i32 - exp_val - 1) as usize
+        } else {
+            0
+        };
+        let mut s = format!("{:.*}", frac_digits, abs_f);
+        if alt {
+            if !s.contains('.') {
+                s.push('.');
+            }
+            s
+        } else {
+            trim_trailing_zeros(&s)
+        }
+    }
+}
+
+fn trim_trailing_zeros(s: &str) -> String {
+    if !s.contains('.') {
+        return s.to_string();
+    }
+    let trimmed = s.trim_end_matches('0');
+    trimmed.trim_end_matches('.').to_string()
+}
+
+fn format_hex_float(abs_f: f64, prec: Option<usize>, upper: bool, alt: bool) -> String {
+    let pfx = if upper { "0X" } else { "0x" };
+    let p_ch = if upper { 'P' } else { 'p' };
+    if abs_f == 0.0 {
+        let frac = match prec {
+            Some(0) => {
+                if alt {
+                    ".".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            Some(p) => format!(".{}", "0".repeat(p)),
+            None => {
+                if alt {
+                    ".".to_string()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        return format!("{}0{}{} +0", pfx, frac, p_ch).replace(" +0", "+0");
+    }
+    let bits = abs_f.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7FF) as i32;
+    let frac_bits = bits & 0x000F_FFFF_FFFF_FFFF;
+    let (lead, exp, mut rem) = if raw_exp == 0 {
+        (0u8, -1022i32, frac_bits)
+    } else {
+        (1u8, raw_exp - 1023, frac_bits)
+    };
+    let mut hex_digits = Vec::with_capacity(13);
+    for shift in (0..13).rev() {
+        let nib = ((rem >> (shift * 4)) & 0xF) as u8;
+        hex_digits.push(nib);
+    }
+    let _ = &mut rem;
+    let mut frac_str = String::new();
+    let count = match prec {
+        Some(p) => p,
+        None => {
+            let mut n = hex_digits.len();
+            while n > 0 && hex_digits[n - 1] == 0 {
+                n -= 1;
+            }
+            n
+        }
+    };
+    for i in 0..count {
+        let d = if i < hex_digits.len() {
+            hex_digits[i]
+        } else {
+            0
+        };
+        let ch = if upper {
+            b"0123456789ABCDEF"[d as usize] as char
+        } else {
+            b"0123456789abcdef"[d as usize] as char
+        };
+        frac_str.push(ch);
+    }
+    let dot = if !frac_str.is_empty() || alt { "." } else { "" };
+    let esign = if exp < 0 { '-' } else { '+' };
+    format!(
+        "{}{}{}{}{}{}{}",
+        pfx,
+        lead,
+        dot,
+        frac_str,
+        p_ch,
+        esign,
+        exp.abs()
+    )
+}
+
+fn format_quoted(vm: &Vm, val: GcValue, out: &mut Vec<u8>) -> VmResult<()> {
+    match val {
+        GcValue::Nil => out.extend_from_slice(b"nil"),
+        GcValue::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
+        GcValue::Int(i) => {
+            if i == i64::MIN {
+                out.extend_from_slice(b"0x8000000000000000");
+            } else {
+                out.extend_from_slice(i.to_string().as_bytes());
+            }
+        }
+        GcValue::Float(f) => {
+            if f.is_nan() {
+                out.extend_from_slice(b"(0/0)");
+            } else if f.is_infinite() {
+                if f.is_sign_negative() {
+                    out.extend_from_slice(b"-1e9999");
+                } else {
+                    out.extend_from_slice(b"1e9999");
+                }
+            } else {
+                let s = format_lua_float(f);
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+        GcValue::Str(sid) => {
+            let bytes = vm.heap.get_string(sid);
+            out.push(b'"');
+            for (idx, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'"' => out.extend_from_slice(b"\\\""),
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    b'\n' => out.extend_from_slice(b"\\\n"),
+                    0x00..=0x1F | 0x7F => {
+                        let next_is_digit =
+                            bytes.get(idx + 1).is_some_and(|nb| nb.is_ascii_digit());
+                        if next_is_digit {
+                            out.extend_from_slice(format!("\\{:03}", b).as_bytes());
+                        } else {
+                            out.extend_from_slice(format!("\\{}", b).as_bytes());
+                        }
+                    }
+                    _ => out.push(b),
+                }
+            }
+            out.push(b'"');
+        }
+        _ => {
+            return Err(VmError::runtime(
+                format!(
+                "value of type '{}' has no literal form",
+                val.type_name()
+            ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// =============================================================================
+// Full Lua 5.4 `string.pack` / `string.unpack` / `string.packsize`
+// =============================================================================
+
+struct PackHeader {
+    little_endian: bool,
+    max_align: usize,
+}
+
+fn native_little_endian() -> bool {
+    u16::from_ne_bytes([1, 0]) == 1
+}
+
+impl PackHeader {
+    fn new() -> PackHeader {
+        PackHeader {
+            little_endian: native_little_endian(),
+            max_align: 1,
+        }
+    }
+}
+
+enum PackOpt {
+    Int { signed: bool, size: usize },
+    Float(usize),
+    FixedStr(usize),
+    ZStr,
+    LenStr(usize),
+    Pad,
+    AlignAs(usize),
+    Nop,
+}
+
+fn parse_opt_num(fmt: &[u8], pos: &mut usize, default: usize) -> Result<usize, String> {
+    if *pos >= fmt.len() || !fmt[*pos].is_ascii_digit() {
+        return Ok(default);
+    }
+    let mut val = 0usize;
+    while *pos < fmt.len() && fmt[*pos].is_ascii_digit() {
+        val = val
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((fmt[*pos] - b'0') as usize))
+            .ok_or_else(|| "invalid format (integral size overflow)".to_string())?;
+        if val > 0x7FFF_FFFF {
+            return Err("invalid format (size overflow)".to_string());
+        }
+        *pos += 1;
+    }
+    Ok(val)
+}
+
+fn parse_int_size(fmt: &[u8], pos: &mut usize) -> Result<usize, String> {
+    let sz = parse_opt_num(fmt, pos, 4)?;
+    if !(1..=16).contains(&sz) {
+        return Err(format!("integral size ({}) out of limits [1,16]", sz));
+    }
+    Ok(sz)
+}
+
+fn next_pack_opt(
+    fmt: &[u8],
+    pos: &mut usize,
+    hdr: &mut PackHeader,
+) -> Result<(PackOpt, usize), String> {
+    let c = fmt[*pos];
+    *pos += 1;
+    match c {
+        b' ' => Ok((PackOpt::Nop, 1)),
+        b'<' => {
+            hdr.little_endian = true;
+            Ok((PackOpt::Nop, 1))
+        }
+        b'>' => {
+            hdr.little_endian = false;
+            Ok((PackOpt::Nop, 1))
+        }
+        b'=' => {
+            hdr.little_endian = native_little_endian();
+            Ok((PackOpt::Nop, 1))
+        }
+        b'!' => {
+            let a = parse_opt_num(fmt, pos, 8)?;
+            if !(1..=16).contains(&a) {
+                return Err(format!("integral size ({}) out of limits [1,16]", a));
+            }
+            if !a.is_power_of_two() {
+                return Err(format!("alignment ({}) is not power of 2", a));
+            }
+            hdr.max_align = a;
+            Ok((PackOpt::Nop, 1))
+        }
+        b'b' => Ok((
+            PackOpt::Int {
+                signed: true,
+                size: 1,
+            },
+            1,
+        )),
+        b'B' => Ok((
+            PackOpt::Int {
+                signed: false,
+                size: 1,
+            },
+            1,
+        )),
+        b'h' => Ok((
+            PackOpt::Int {
+                signed: true,
+                size: 2,
+            },
+            2,
+        )),
+        b'H' => Ok((
+            PackOpt::Int {
+                signed: false,
+                size: 2,
+            },
+            2,
+        )),
+        b'l' | b'j' => Ok((
+            PackOpt::Int {
+                signed: true,
+                size: 8,
+            },
+            8,
+        )),
+        b'L' | b'J' => Ok((
+            PackOpt::Int {
+                signed: false,
+                size: 8,
+            },
+            8,
+        )),
+        b'T' => Ok((
+            PackOpt::Int {
+                signed: false,
+                size: std::mem::size_of::<usize>(),
+            },
+            std::mem::size_of::<usize>(),
+        )),
+        b'i' => {
+            let sz = parse_int_size(fmt, pos)?;
+            Ok((
+                PackOpt::Int {
+                    signed: true,
+                    size: sz,
+                },
+                sz,
+            ))
+        }
+        b'I' => {
+            let sz = parse_int_size(fmt, pos)?;
+            Ok((
+                PackOpt::Int {
+                    signed: false,
+                    size: sz,
+                },
+                sz,
+            ))
+        }
+        b'f' => Ok((PackOpt::Float(4), 4)),
+        b'd' | b'n' => Ok((PackOpt::Float(8), 8)),
+        b'c' => {
+            if *pos >= fmt.len() || !fmt[*pos].is_ascii_digit() {
+                return Err("missing size for format option 'c'".to_string());
+            }
+            let sz = parse_opt_num(fmt, pos, 0)?;
+            Ok((PackOpt::FixedStr(sz), 1))
+        }
+        b'z' => Ok((PackOpt::ZStr, 1)),
+        b's' => {
+            let sz = parse_opt_num(fmt, pos, std::mem::size_of::<usize>())?;
+            if !(1..=16).contains(&sz) {
+                return Err(format!("integral size ({}) out of limits [1,16]", sz));
+            }
+            Ok((PackOpt::LenStr(sz), sz))
+        }
+        b'x' => Ok((PackOpt::Pad, 1)),
+        b'X' => {
+            if *pos >= fmt.len() {
+                return Err("invalid next option for option 'X'".to_string());
+            }
+            let (inner, align) = next_pack_opt(fmt, pos, hdr)?;
+            match inner {
+                PackOpt::Int { .. } | PackOpt::Float(_) | PackOpt::LenStr(_) => {
+                    Ok((PackOpt::AlignAs(align), align))
+                }
+                _ => Err("invalid next option for option 'X'".to_string()),
+            }
+        }
+        _ => Err(format!("invalid format option '{}'", c as char)),
+    }
+}
+
+fn align_padding(offset: usize, align: usize, max_align: usize) -> Result<usize, String> {
+    let eff = align.min(max_align);
+    if eff <= 1 {
+        return Ok(0);
+    }
+    if !eff.is_power_of_two() {
+        return Err("format asks for alignment not power of 2".to_string());
+    }
+    let rem = offset % eff;
+    if rem == 0 { Ok(0) } else { Ok(eff - rem) }
+}
+
+fn pack_int_bytes(
+    val: i64,
+    signed: bool,
+    size: usize,
+    little: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if size < 8 {
+        if signed {
+            let limit = 1i64 << (size * 8 - 1);
+            if val < -limit || val >= limit {
+                return Err("integer overflow".to_string());
+            }
+        } else {
+            let limit = 1u64 << (size * 8);
+            if (val as u64) >= limit {
+                return Err("unsigned overflow".to_string());
+            }
+        }
+    }
+    let fill = if signed && val < 0 { 0xFFu8 } else { 0x00u8 };
+    let mut tmp = vec![fill; size];
+    let mut u = val as u64;
+    if little {
+        for i in 0..size.min(8) {
+            tmp[i] = (u & 0xFF) as u8;
+            u >>= 8;
+        }
+    } else {
+        for i in 0..size.min(8) {
+            tmp[size - 1 - i] = (u & 0xFF) as u8;
+            u >>= 8;
+        }
+    }
+    out.extend_from_slice(&tmp);
+    Ok(())
+}
+
+fn unpack_int_bytes(slice: &[u8], signed: bool, little: bool) -> Result<i64, String> {
+    let size = slice.len();
+    let mut res: u64 = 0;
+    let limit = size.min(8);
+    for i in (0..limit).rev() {
+        let byte = if little {
+            slice[i]
+        } else {
+            slice[size - 1 - i]
+        };
+        res = (res << 8) | (byte as u64);
+    }
+    if size > 8 {
+        let sign_byte = if signed && ((if little { slice[size - 1] } else { slice[0] }) & 0x80) != 0
+        {
+            0xFFu8
+        } else {
+            0x00u8
+        };
+        for i in 8..size {
+            let b = if little {
+                slice[i]
+            } else {
+                slice[size - 1 - i]
+            };
+            if b != sign_byte {
+                return Err(format!("{}-byte integer does not fit into Lua Integer", size));
+            }
+        }
+    } else if size < 8 && signed {
+        let shift = (8 - size) * 8;
+        return Ok(((res << shift) as i64) >> shift);
+    }
+    Ok(res as i64)
+}
+
+fn string_packsize(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let fmt = check_bytes(vm, args, 0, "packsize")?;
+    let mut hdr = PackHeader::new();
+    let mut pos = 0usize;
+    let mut total = 0usize;
+
+    while pos < fmt.len() {
+        let (opt, align) = next_pack_opt(&fmt, &mut pos, &mut hdr).map_err(VmError::runtime)?;
+        let pad = align_padding(total, align, hdr.max_align).map_err(VmError::runtime)?;
+        total = total
+            .checked_add(pad)
+            .ok_or_else(|| VmError::runtime("format result too large".to_string()))?;
+        match opt {
+            PackOpt::Nop | PackOpt::AlignAs(_) => {}
+            PackOpt::Pad => total += 1,
+            PackOpt::Int { size, .. } | PackOpt::Float(size) | PackOpt::FixedStr(size) => {
+                total = total
+                    .checked_add(size)
+                    .ok_or_else(|| VmError::runtime("format result too large".to_string()))?;
+            }
+            PackOpt::ZStr | PackOpt::LenStr(_) => {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'packsize' (variable-length format)".to_string(),
+                ));
+            }
+        }
+        if total > 0x7FFF_FFFF {
+            return Err(VmError::runtime("format result too large".to_string()));
+        }
+    }
+    Ok(NativeOutcome::Return(vec![GcValue::Int(total as i64)]))
+}
+
+fn string_pack(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let fmt = check_bytes(vm, args, 0, "pack")?;
+    let mut hdr = PackHeader::new();
+    let mut pos = 0usize;
+    let mut arg_idx = 1usize;
+    let mut out = Vec::new();
+
+    while pos < fmt.len() {
+        let (opt, align) = next_pack_opt(&fmt, &mut pos, &mut hdr).map_err(VmError::runtime)?;
+        let pad = align_padding(out.len(), align, hdr.max_align).map_err(VmError::runtime)?;
+        for _ in 0..pad {
+            out.push(0);
+        }
+        match opt {
+            PackOpt::Nop | PackOpt::AlignAs(_) => {}
+            PackOpt::Pad => out.push(0),
+            PackOpt::Int { signed, size } => {
+                let n = check_int(vm, args, arg_idx, "pack")?;
+                pack_int_bytes(n, signed, size, hdr.little_endian, &mut out)
+                    .map_err(VmError::runtime)?;
+                arg_idx += 1;
+            }
+            PackOpt::Float(4) => {
+                let f = check_float(vm, args, arg_idx, "pack")? as f32;
+                let b = if hdr.little_endian {
+                    f.to_le_bytes()
+                } else {
+                    f.to_be_bytes()
+                };
+                out.extend_from_slice(&b);
+                arg_idx += 1;
+            }
+            PackOpt::Float(8) => {
+                let f = check_float(vm, args, arg_idx, "pack")?;
+                let b = if hdr.little_endian {
+                    f.to_le_bytes()
+                } else {
+                    f.to_be_bytes()
+                };
+                out.extend_from_slice(&b);
+                arg_idx += 1;
+            }
+            PackOpt::Float(_) => unreachable!(),
+            PackOpt::FixedStr(size) => {
+                let s = check_bytes(vm, args, arg_idx, "pack")?;
+                if s.len() > size {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #{} to 'pack' (string longer than given size)",
+                        arg_idx + 1
+                    ),
+                    ));
+                }
+                out.extend_from_slice(&s);
+                for _ in s.len()..size {
+                    out.push(0);
+                }
+                arg_idx += 1;
+            }
+            PackOpt::ZStr => {
+                let s = check_bytes(vm, args, arg_idx, "pack")?;
+                if s.contains(&0) {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #{} to 'pack' (string contains zeros)",
+                        arg_idx + 1
+                    ),
+                    ));
+                }
+                out.extend_from_slice(&s);
+                out.push(0);
+                arg_idx += 1;
+            }
+            PackOpt::LenStr(len_sz) => {
+                let s = check_bytes(vm, args, arg_idx, "pack")?;
+                if len_sz < 8 && (s.len() as u64) >= (1u64 << (len_sz * 8)) {
+                    return Err(VmError::runtime(
+                        "string length does not fit in given size".to_string(),
+                    ));
+                }
+                pack_int_bytes(s.len() as i64, false, len_sz, hdr.little_endian, &mut out)
+                    .map_err(VmError::runtime)?;
+                out.extend_from_slice(&s);
+                arg_idx += 1;
+            }
+        }
+    }
+
+    let sid = vm.heap.alloc_string(out).map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+}
+
+fn string_unpack(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let fmt = check_bytes(vm, args, 0, "unpack")?;
+    let data = check_bytes(vm, args, 1, "unpack")?;
+    let raw_init = if args.len() >= 3 && !args[2].is_nil() {
+        check_int(vm, args, 2, "unpack")?
+    } else {
+        1
+    };
+    let init_pos = resolve_pos(raw_init, data.len());
+    if init_pos < 1 || init_pos > (data.len() as i64) + 1 {
+        return Err(VmError::runtime(
+            "bad argument #3 to 'unpack' (initial position out of string)".to_string(),
+        ));
+    }
+
+    let mut hdr = PackHeader::new();
+    let mut fpos = 0usize;
+    let mut dpos = (init_pos - 1) as usize;
+    let mut results = Vec::new();
+
+    while fpos < fmt.len() {
+        let (opt, align) = next_pack_opt(&fmt, &mut fpos, &mut hdr).map_err(VmError::runtime)?;
+        let pad = align_padding(dpos, align, hdr.max_align).map_err(VmError::runtime)?;
+        if dpos + pad > data.len() {
+            return Err(VmError::runtime("data string too short".to_string()));
+        }
+        dpos += pad;
+        match opt {
+            PackOpt::Nop | PackOpt::AlignAs(_) => {}
+            PackOpt::Pad => {
+                if dpos + 1 > data.len() {
+                    return Err(VmError::runtime("data string too short".to_string()));
+                }
+                dpos += 1;
+            }
+            PackOpt::Int { signed, size } => {
+                if dpos + size > data.len() {
+                    return Err(VmError::runtime("data string too short".to_string()));
+                }
+                let n = unpack_int_bytes(&data[dpos..dpos + size], signed, hdr.little_endian)
+                    .map_err(VmError::runtime)?;
+                dpos += size;
+                results.push(GcValue::Int(n));
+            }
+            PackOpt::Float(4) => {
+                if dpos + 4 > data.len() {
+                    return Err(VmError::runtime("data string too short".to_string()));
+                }
+                let mut arr = [0u8; 4];
+                arr.copy_from_slice(&data[dpos..dpos + 4]);
+                let f = if hdr.little_endian {
+                    f32::from_le_bytes(arr)
+                } else {
+                    f32::from_be_bytes(arr)
+                };
+                dpos += 4;
+                results.push(GcValue::Float(f as f64));
+            }
+            PackOpt::Float(8) => {
+                if dpos + 8 > data.len() {
+                    return Err(VmError::runtime("data string too short".to_string()));
+                }
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&data[dpos..dpos + 8]);
+                let f = if hdr.little_endian {
+                    f64::from_le_bytes(arr)
+                } else {
+                    f64::from_be_bytes(arr)
+                };
+                dpos += 8;
+                results.push(GcValue::Float(f));
+            }
+            PackOpt::Float(_) => unreachable!(),
+            PackOpt::FixedStr(size) => {
+                if dpos + size > data.len() {
+                    return Err(VmError::runtime("data string too short".to_string()));
+                }
+                let sid = vm
+                    .heap
+                    .alloc_string(data[dpos..dpos + size].to_vec())
+                    .map_err(VmError::from_lua_error)?;
+                dpos += size;
+                results.push(GcValue::Str(sid));
+            }
+            PackOpt::ZStr => {
+                let start = dpos;
+                while dpos < data.len() && data[dpos] != 0 {
+                    dpos += 1;
+                }
+                if dpos >= data.len() {
+                    return Err(VmError::runtime(
+                        "unfinished string for format 'z'".to_string(),
+                    ));
+                }
+                let sid = vm
+                    .heap
+                    .alloc_string(data[start..dpos].to_vec())
+                    .map_err(VmError::from_lua_error)?;
+                dpos += 1; // skip NUL terminator
+                results.push(GcValue::Str(sid));
+            }
+            PackOpt::LenStr(len_sz) => {
+                if dpos + len_sz > data.len() {
+                    return Err(VmError::runtime("data string too short".to_string()));
+                }
+                let slen = unpack_int_bytes(&data[dpos..dpos + len_sz], false, hdr.little_endian)
+                    .map_err(VmError::runtime)? as usize;
+                dpos += len_sz;
+                if dpos + slen > data.len() {
+                    return Err(VmError::runtime("data string too short".to_string()));
+                }
+                let sid = vm
+                    .heap
+                    .alloc_string(data[dpos..dpos + slen].to_vec())
+                    .map_err(VmError::from_lua_error)?;
+                dpos += slen;
+                results.push(GcValue::Str(sid));
+            }
+        }
+    }
+
+    results.push(GcValue::Int((dpos + 1) as i64));
+    Ok(NativeOutcome::Return(results))
+}

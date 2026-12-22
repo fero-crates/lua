@@ -1,0 +1,341 @@
+//! Full Lua 5.4 `math` standard library with deterministic xoshiro256** PRNG.
+
+use crate::{
+    error::LuaResult,
+    stdlib::{check_float, check_int, set_table_builtin, set_table_field},
+    value::{BuiltinId, GcValue, float_to_int_exact},
+    vm::{NativeOutcome, Vm, VmError, VmResult},
+};
+
+pub(crate) fn install(vm: &mut Vm) -> LuaResult<()> {
+    let tbl = vm.heap.alloc_table(0, 32)?;
+    set_table_field(vm, tbl, "pi", GcValue::Float(std::f64::consts::PI))?;
+    set_table_field(vm, tbl, "huge", GcValue::Float(f64::INFINITY))?;
+    set_table_field(vm, tbl, "maxinteger", GcValue::Int(i64::MAX))?;
+    set_table_field(vm, tbl, "mininteger", GcValue::Int(i64::MIN))?;
+
+    let fns = [
+        ("abs", BuiltinId::MathAbs),
+        ("acos", BuiltinId::MathAcos),
+        ("asin", BuiltinId::MathAsin),
+        ("atan", BuiltinId::MathAtan),
+        ("ceil", BuiltinId::MathCeil),
+        ("cos", BuiltinId::MathCos),
+        ("deg", BuiltinId::MathDeg),
+        ("exp", BuiltinId::MathExp),
+        ("floor", BuiltinId::MathFloor),
+        ("fmod", BuiltinId::MathFmod),
+        ("log", BuiltinId::MathLog),
+        ("max", BuiltinId::MathMax),
+        ("min", BuiltinId::MathMin),
+        ("modf", BuiltinId::MathModf),
+        ("rad", BuiltinId::MathRad),
+        ("random", BuiltinId::MathRandom),
+        ("randomseed", BuiltinId::MathRandomSeed),
+        ("sin", BuiltinId::MathSin),
+        ("sqrt", BuiltinId::MathSqrt),
+        ("tan", BuiltinId::MathTan),
+        ("tointeger", BuiltinId::MathToInteger),
+        ("type", BuiltinId::MathType),
+        ("ult", BuiltinId::MathUlt),
+    ];
+    for (name, id) in fns {
+        set_table_builtin(vm, tbl, name, id)?;
+    }
+
+    let g = vm.globals;
+    set_table_field(vm, g, "math", GcValue::Table(tbl))?;
+    Ok(())
+}
+
+pub(crate) fn call(vm: &mut Vm, id: BuiltinId, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    match id {
+        BuiltinId::MathAbs => {
+            let v = args.first().copied().unwrap_or(GcValue::Nil);
+            if let GcValue::Int(i) = v {
+                return Ok(NativeOutcome::Return(vec![GcValue::Int(i.wrapping_abs())]));
+            }
+            let f = check_float(vm, args, 0, "abs")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.abs())]))
+        }
+        BuiltinId::MathAcos => {
+            let f = check_float(vm, args, 0, "acos")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.acos())]))
+        }
+        BuiltinId::MathAsin => {
+            let f = check_float(vm, args, 0, "asin")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.asin())]))
+        }
+        BuiltinId::MathAtan => {
+            let y = check_float(vm, args, 0, "atan")?;
+            let x = if args.len() >= 2 && !args[1].is_nil() {
+                check_float(vm, args, 1, "atan")?
+            } else {
+                1.0
+            };
+            Ok(NativeOutcome::Return(vec![GcValue::Float(y.atan2(x))]))
+        }
+        BuiltinId::MathCeil => {
+            let v = args.first().copied().unwrap_or(GcValue::Nil);
+            if let GcValue::Int(i) = v {
+                return Ok(NativeOutcome::Return(vec![GcValue::Int(i)]));
+            }
+            let f = check_float(vm, args, 0, "ceil")?.ceil();
+            Ok(NativeOutcome::Return(vec![push_num_int(f)]))
+        }
+        BuiltinId::MathFloor => {
+            let v = args.first().copied().unwrap_or(GcValue::Nil);
+            if let GcValue::Int(i) = v {
+                return Ok(NativeOutcome::Return(vec![GcValue::Int(i)]));
+            }
+            let f = check_float(vm, args, 0, "floor")?.floor();
+            Ok(NativeOutcome::Return(vec![push_num_int(f)]))
+        }
+        BuiltinId::MathCos => {
+            let f = check_float(vm, args, 0, "cos")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.cos())]))
+        }
+        BuiltinId::MathSin => {
+            let f = check_float(vm, args, 0, "sin")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.sin())]))
+        }
+        BuiltinId::MathTan => {
+            let f = check_float(vm, args, 0, "tan")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.tan())]))
+        }
+        BuiltinId::MathDeg => {
+            let f = check_float(vm, args, 0, "deg")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.to_degrees())]))
+        }
+        BuiltinId::MathRad => {
+            let f = check_float(vm, args, 0, "rad")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.to_radians())]))
+        }
+        BuiltinId::MathExp => {
+            let f = check_float(vm, args, 0, "exp")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.exp())]))
+        }
+        BuiltinId::MathSqrt => {
+            let f = check_float(vm, args, 0, "sqrt")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(f.sqrt())]))
+        }
+        BuiltinId::MathLog => {
+            let x = check_float(vm, args, 0, "log")?;
+            let res = if args.len() < 2 || args[1].is_nil() {
+                x.ln()
+            } else {
+                let base = check_float(vm, args, 1, "log")?;
+                if base == 2.0 {
+                    x.log2()
+                } else if base == 10.0 {
+                    x.log10()
+                } else {
+                    x.ln() / base.ln()
+                }
+            };
+            Ok(NativeOutcome::Return(vec![GcValue::Float(res)]))
+        }
+        BuiltinId::MathFmod => {
+            let a = args.first().copied().unwrap_or(GcValue::Nil);
+            let b = args.get(1).copied().unwrap_or(GcValue::Nil);
+            if let (GcValue::Int(x), GcValue::Int(y)) = (a, b) {
+                if y == 0 {
+                    return Err(VmError::runtime(
+                        "bad argument #2 to 'fmod' (zero)".to_string(),
+                    ));
+                }
+                let r = if x == i64::MIN && y == -1 { 0 } else { x % y };
+                return Ok(NativeOutcome::Return(vec![GcValue::Int(r)]));
+            }
+            let x = check_float(vm, args, 0, "fmod")?;
+            let y = check_float(vm, args, 1, "fmod")?;
+            Ok(NativeOutcome::Return(vec![GcValue::Float(x % y)]))
+        }
+        BuiltinId::MathModf => {
+            let v = args.first().copied().unwrap_or(GcValue::Nil);
+            if let GcValue::Int(i) = v {
+                return Ok(NativeOutcome::Return(
+                    vec![
+                    GcValue::Int(i),
+                    GcValue::Float(0.0),
+                ],
+                ));
+            }
+            let f = check_float(vm, args, 0, "modf")?;
+            if f.is_nan() {
+                return Ok(NativeOutcome::Return(
+                    vec![
+                    GcValue::Float(f64::NAN),
+                    GcValue::Float(f64::NAN),
+                ],
+                ));
+            }
+            if f.is_infinite() {
+                return Ok(NativeOutcome::Return(
+                    vec![
+                    GcValue::Float(f),
+                    GcValue::Float(0.0),
+                ],
+                ));
+            }
+            let int_part = f.trunc();
+            let frac_part = if f == int_part { 0.0 } else { f - int_part };
+            Ok(NativeOutcome::Return(
+                vec![
+                push_num_int(int_part),
+                GcValue::Float(frac_part),
+            ],
+            ))
+        }
+        BuiltinId::MathMax => {
+            if args.is_empty() {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'max' (value expected)".to_string(),
+                ));
+            }
+            let mut best = args[0];
+            for &v in &args[1..] {
+                if vm.op_lt(best, v)? {
+                    best = v;
+                }
+            }
+            Ok(NativeOutcome::Return(vec![best]))
+        }
+        BuiltinId::MathMin => {
+            if args.is_empty() {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'min' (value expected)".to_string(),
+                ));
+            }
+            let mut best = args[0];
+            for &v in &args[1..] {
+                if vm.op_lt(v, best)? {
+                    best = v;
+                }
+            }
+            Ok(NativeOutcome::Return(vec![best]))
+        }
+        BuiltinId::MathToInteger => {
+            let v = args.first().copied().unwrap_or(GcValue::Nil);
+            let res = vm.coerce_to_int(v).map_or(GcValue::Nil, GcValue::Int);
+            Ok(NativeOutcome::Return(vec![res]))
+        }
+        BuiltinId::MathType => {
+            let Some(&v) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'type' (value expected)".to_string(),
+                ));
+            };
+            let res = match v {
+                GcValue::Int(_) => {
+                    let s = vm
+                        .heap
+                        .alloc_str("integer")
+                        .map_err(VmError::from_lua_error)?;
+                    GcValue::Str(s)
+                }
+                GcValue::Float(_) => {
+                    let s = vm
+                        .heap
+                        .alloc_str("float")
+                        .map_err(VmError::from_lua_error)?;
+                    GcValue::Str(s)
+                }
+                _ => GcValue::Nil,
+            };
+            Ok(NativeOutcome::Return(vec![res]))
+        }
+        BuiltinId::MathUlt => {
+            let a = check_int(vm, args, 0, "ult")? as u64;
+            let b = check_int(vm, args, 1, "ult")? as u64;
+            Ok(NativeOutcome::Return(vec![GcValue::Bool(a < b)]))
+        }
+        BuiltinId::MathRandom => {
+            let r = vm.next_rand_u64();
+            if args.is_empty() {
+                // Uniform double in [0, 1) using top 53 bits (exact Lua 5.4 `I2d`)
+                let f = ((r >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                return Ok(NativeOutcome::Return(vec![GcValue::Float(f)]));
+            }
+            let (low, up) = if args.len() == 1 {
+                let u = check_int(vm, args, 0, "random")?;
+                if u == 0 {
+                    return Ok(NativeOutcome::Return(vec![GcValue::Int(r as i64)]));
+                }
+                (1i64, u)
+            } else if args.len() == 2 {
+                (
+                    check_int(vm, args, 0, "random")?,
+                    check_int(vm, args, 1, "random")?,
+                )
+            } else {
+                return Err(VmError::runtime(
+                    "wrong number of arguments to 'random'".to_string(),
+                ));
+            };
+            if low > up {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'random' (interval is empty)".to_string(),
+                ));
+            }
+            let span = (up as u64).wrapping_sub(low as u64);
+            let offset = if span == u64::MAX {
+                r
+            } else {
+                project_rand(vm, r, span)
+            };
+            Ok(NativeOutcome::Return(
+                vec![GcValue::Int(
+                (low as u64).wrapping_add(offset) as i64,
+            )],
+            ))
+        }
+        BuiltinId::MathRandomSeed => {
+            let s1 = if !args.is_empty() && !args[0].is_nil() {
+                check_int(vm, args, 0, "randomseed")? as u64
+            } else {
+                vm.next_rand_u64() ^ 0xA5A5_5A5A_F0F0_0F0F
+            };
+            let s2 = if args.len() >= 2 && !args[1].is_nil() {
+                check_int(vm, args, 1, "randomseed")? as u64
+            } else {
+                0
+            };
+            vm.seed_rng(s1, s2);
+            Ok(NativeOutcome::Return(
+                vec![
+                GcValue::Int(s1 as i64),
+                GcValue::Int(s2 as i64),
+            ],
+            ))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn push_num_int(f: f64) -> GcValue {
+    match float_to_int_exact(f) {
+        Some(i) => GcValue::Int(i),
+        None => GcValue::Float(f),
+    }
+}
+
+fn project_rand(vm: &mut Vm, mut ran: u64, n: u64) -> u64 {
+    if (n & (n + 1)) == 0 {
+        return ran & n;
+    }
+    let mut lim = n;
+    lim |= lim >> 1;
+    lim |= lim >> 2;
+    lim |= lim >> 4;
+    lim |= lim >> 8;
+    lim |= lim >> 16;
+    lim |= lim >> 32;
+    loop {
+        let candidate = ran & lim;
+        if candidate <= n {
+            return candidate;
+        }
+        ran = vm.next_rand_u64();
+    }
+}

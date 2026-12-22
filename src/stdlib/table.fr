@@ -1,0 +1,378 @@
+//! Full Lua 5.4 `table` standard library (`concat`, `insert`, `move`, `pack`,
+//! `remove`, `sort`, `unpack`) with metamethod support (`__index`, `__newindex`, `__len`).
+
+use crate::{
+    error::LuaResult,
+    stdlib::{check_bytes, check_int, set_table_builtin, set_table_field},
+    value::{BuiltinId, GcValue},
+    vm::{NativeOutcome, Vm, VmError, VmResult},
+};
+
+pub(crate) fn install(vm: &mut Vm) -> LuaResult<()> {
+    let tbl = vm.heap.alloc_table(0, 12)?;
+    let fns = [
+        ("concat", BuiltinId::TableConcat),
+        ("insert", BuiltinId::TableInsert),
+        ("move", BuiltinId::TableMove),
+        ("pack", BuiltinId::TablePack),
+        ("remove", BuiltinId::TableRemove),
+        ("sort", BuiltinId::TableSort),
+        ("unpack", BuiltinId::TableUnpack),
+    ];
+    for (name, id) in fns {
+        set_table_builtin(vm, tbl, name, id)?;
+    }
+    let g = vm.globals;
+    set_table_field(vm, g, "table", GcValue::Table(tbl))?;
+    Ok(())
+}
+
+fn table_len(vm: &mut Vm, val: GcValue, fn_name: &str) -> VmResult<i64> {
+    if !matches!(val, GcValue::Table(_)) && vm.get_metatable(val).is_none() {
+        return Err(VmError::runtime(
+            format!(
+            "bad argument #1 to '{}' (table expected, got {})",
+            fn_name,
+            val.type_name()
+        ),
+        ));
+    }
+    if let Some(mm) = vm.get_metamethod(val, "__len") {
+        let rets = vm.call_value(mm, &[val, val])?;
+        let r = rets.first().copied().unwrap_or(GcValue::Nil);
+        return vm
+            .coerce_to_int(r)
+            .ok_or_else(|| VmError::runtime("object length is not an integer".to_string()));
+    }
+    if let GcValue::Table(id) = val {
+        Ok(vm.heap.get_table(id).raw_len() as i64)
+    } else {
+        Err(VmError::runtime(
+            format!(
+            "bad argument #1 to '{}' (table expected, got {})",
+            fn_name,
+            val.type_name()
+        ),
+        ))
+    }
+}
+
+pub(crate) fn call(vm: &mut Vm, id: BuiltinId, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    match id {
+        BuiltinId::TableConcat => {
+            let list = args.first().copied().unwrap_or(GcValue::Nil);
+            let len = table_len(vm, list, "concat")?;
+            let sep = if args.len() >= 2 && !args[1].is_nil() {
+                check_bytes(vm, args, 1, "concat")?
+            } else {
+                Vec::new()
+            };
+            let i = if args.len() >= 3 && !args[2].is_nil() {
+                check_int(vm, args, 2, "concat")?
+            } else {
+                1
+            };
+            let j = if args.len() >= 4 && !args[3].is_nil() {
+                check_int(vm, args, 3, "concat")?
+            } else {
+                len
+            };
+            let mut buf = Vec::new();
+            let mut idx = i;
+            while idx <= j {
+                if idx > i {
+                    buf.extend_from_slice(&sep);
+                }
+                let elem = vm.get_index(list, GcValue::Int(idx))?;
+                match elem {
+                    GcValue::Str(sid) => buf.extend_from_slice(vm.heap.get_string(sid)),
+                    GcValue::Int(_) | GcValue::Float(_) => {
+                        buf.extend_from_slice(&vm.primitive_to_bytes(elem));
+                    }
+                    _ => {
+                        return Err(VmError::runtime(
+                            format!(
+                            "invalid value ({}) at index {} in table for 'concat'",
+                            elem.type_name(),
+                            idx
+                        ),
+                        ));
+                    }
+                }
+                if idx == i64::MAX {
+                    break;
+                }
+                idx += 1;
+            }
+            let sid = vm.heap.alloc_string(buf).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::TableInsert => {
+            let list = args.first().copied().unwrap_or(GcValue::Nil);
+            let e = table_len(vm, list, "insert")?.wrapping_add(1);
+            let (pos, val) = match args.len() {
+                2 => (e, args[1]),
+                3 => {
+                    let p = check_int(vm, args, 1, "insert")?;
+                    if p < 1 || p > e {
+                        return Err(VmError::runtime(
+                            "bad argument #2 to 'insert' (position out of bounds)".to_string(),
+                        ));
+                    }
+                    (p, args[2])
+                }
+                _ => {
+                    return Err(VmError::runtime(
+                        "wrong number of arguments to 'insert'".to_string(),
+                    ));
+                }
+            };
+            let mut i = e;
+            while i > pos {
+                let prev = vm.get_index(list, GcValue::Int(i - 1))?;
+                vm.set_index(list, GcValue::Int(i), prev)?;
+                i -= 1;
+            }
+            vm.set_index(list, GcValue::Int(pos), val)?;
+            Ok(NativeOutcome::Return(Vec::new()))
+        }
+        BuiltinId::TableRemove => {
+            let list = args.first().copied().unwrap_or(GcValue::Nil);
+            let size = table_len(vm, list, "remove")?;
+            let pos = if args.len() >= 2 && !args[1].is_nil() {
+                check_int(vm, args, 1, "remove")?
+            } else {
+                size
+            };
+            if pos != size && (pos < 1 || pos > size + 1) {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'remove' (position out of bounds)".to_string(),
+                ));
+            }
+            let removed = vm.get_index(list, GcValue::Int(pos))?;
+            let mut i = pos;
+            while i < size {
+                let next_v = vm.get_index(list, GcValue::Int(i + 1))?;
+                vm.set_index(list, GcValue::Int(i), next_v)?;
+                i += 1;
+            }
+            vm.set_index(list, GcValue::Int(i), GcValue::Nil)?;
+            Ok(NativeOutcome::Return(vec![removed]))
+        }
+        BuiltinId::TableMove => {
+            let a1 = args.first().copied().unwrap_or(GcValue::Nil);
+            if !matches!(a1, GcValue::Table(_)) && vm.get_metatable(a1).is_none() {
+                return Err(VmError::runtime(
+                    format!(
+                    "bad argument #1 to 'move' (table expected, got {})",
+                    a1.type_name()
+                ),
+                ));
+            }
+            let f = check_int(vm, args, 1, "move")?;
+            let e = check_int(vm, args, 2, "move")?;
+            let t = check_int(vm, args, 3, "move")?;
+            let a2 = if args.len() >= 5 && !args[4].is_nil() {
+                let dst = args[4];
+                if !matches!(dst, GcValue::Table(_)) && vm.get_metatable(dst).is_none() {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #5 to 'move' (table expected, got {})",
+                        dst.type_name()
+                    ),
+                    ));
+                }
+                dst
+            } else {
+                a1
+            };
+            if e >= f {
+                let n = (e as i128) - (f as i128) + 1;
+                if n > (i64::MAX as i128) {
+                    return Err(VmError::runtime("too many elements to move".to_string()));
+                }
+                if (t as i128) + n - 1 > (i64::MAX as i128) {
+                    return Err(VmError::runtime("destination wrap around".to_string()));
+                }
+                let count = n as i64;
+                if t > e || t <= f || !a1.raw_eq(a2) {
+                    for i in 0..count {
+                        let v = vm.get_index(a1, GcValue::Int(f + i))?;
+                        vm.set_index(a2, GcValue::Int(t + i), v)?;
+                    }
+                } else {
+                    for i in (0..count).rev() {
+                        let v = vm.get_index(a1, GcValue::Int(f + i))?;
+                        vm.set_index(a2, GcValue::Int(t + i), v)?;
+                    }
+                }
+            }
+            Ok(NativeOutcome::Return(vec![a2]))
+        }
+        BuiltinId::TablePack => {
+            let tid = vm
+                .heap
+                .alloc_table(args.len(), 1)
+                .map_err(VmError::from_lua_error)?;
+            let tbl = vm.heap.get_table_mut(tid);
+            for (i, &v) in args.iter().enumerate() {
+                let _ = tbl.raw_set(GcValue::Int((i + 1) as i64), v);
+            }
+            set_table_field(vm, tid, "n", GcValue::Int(args.len() as i64))
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Table(tid)]))
+        }
+        BuiltinId::TableUnpack => {
+            let list = args.first().copied().unwrap_or(GcValue::Nil);
+            let i = if args.len() >= 2 && !args[1].is_nil() {
+                check_int(vm, args, 1, "unpack")?
+            } else {
+                1
+            };
+            let j = if args.len() >= 3 && !args[2].is_nil() {
+                check_int(vm, args, 2, "unpack")?
+            } else {
+                table_len(vm, list, "unpack")?
+            };
+            if i > j {
+                return Ok(NativeOutcome::Return(Vec::new()));
+            }
+            let count = (j as i128) - (i as i128) + 1;
+            if count > 1_000_000 {
+                return Err(VmError::runtime("too many results to unpack".to_string()));
+            }
+            let mut out = Vec::with_capacity(count as usize);
+            let mut idx = i;
+            while idx <= j {
+                out.push(vm.get_index(list, GcValue::Int(idx))?);
+                if idx == i64::MAX {
+                    break;
+                }
+                idx += 1;
+            }
+            Ok(NativeOutcome::Return(out))
+        }
+        BuiltinId::TableSort => {
+            let list = args.first().copied().unwrap_or(GcValue::Nil);
+            let n = table_len(vm, list, "sort")?;
+            let comp = match args.get(1).copied() {
+                None | Some(GcValue::Nil) => None,
+                Some(v) => Some(v),
+            };
+            if n <= 1 {
+                return Ok(NativeOutcome::Return(Vec::new()));
+            }
+            if n > 10_000_000 {
+                return Err(VmError::runtime("array too big".to_string()));
+            }
+            // Quicksort in-place over Lua table indices 1..=n (matching PUC Lua's invalid order
+            // detection!)
+            aux_sort(vm, list, 1, n, comp)?;
+            Ok(NativeOutcome::Return(Vec::new()))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn sort_comp(vm: &mut Vm, a: GcValue, b: GcValue, comp: Option<GcValue>) -> VmResult<bool> {
+    if let Some(cf) = comp {
+        let rets = vm.call_value(cf, &[a, b])?;
+        Ok(rets.first().copied().unwrap_or(GcValue::Nil).is_truthy())
+    } else {
+        vm.op_lt(a, b)
+    }
+}
+
+fn aux_sort(
+    vm: &mut Vm,
+    list: GcValue,
+    mut lo: i64,
+    mut up: i64,
+    comp: Option<GcValue>,
+) -> VmResult<()> {
+    while lo < up {
+        // Sort lo, mid, up (median-of-three pivot)
+        let a_lo = vm.get_index(list, GcValue::Int(lo))?;
+        let a_up = vm.get_index(list, GcValue::Int(up))?;
+        if sort_comp(vm, a_up, a_lo, comp)? {
+            vm.set_index(list, GcValue::Int(lo), a_up)?;
+            vm.set_index(list, GcValue::Int(up), a_lo)?;
+        }
+        if up - lo == 1 {
+            return Ok(());
+        }
+        let mid = lo + (up - lo) / 2;
+        let a_mid = vm.get_index(list, GcValue::Int(mid))?;
+        let a_lo2 = vm.get_index(list, GcValue::Int(lo))?;
+        if sort_comp(vm, a_mid, a_lo2, comp)? {
+            vm.set_index(list, GcValue::Int(mid), a_lo2)?;
+            vm.set_index(list, GcValue::Int(lo), a_mid)?;
+        } else {
+            let a_up2 = vm.get_index(list, GcValue::Int(up))?;
+            if sort_comp(vm, a_up2, a_mid, comp)? {
+                vm.set_index(list, GcValue::Int(up), a_mid)?;
+                vm.set_index(list, GcValue::Int(mid), a_up2)?;
+            }
+        }
+        if up - lo == 2 {
+            return Ok(());
+        }
+
+        // Put pivot at up - 1
+        let pivot = vm.get_index(list, GcValue::Int(mid))?;
+        let tmp = vm.get_index(list, GcValue::Int(up - 1))?;
+        vm.set_index(list, GcValue::Int(mid), tmp)?;
+        vm.set_index(list, GcValue::Int(up - 1), pivot)?;
+
+        let mut i = lo;
+        let mut j = up - 1;
+        loop {
+            loop {
+                i += 1;
+                let ai = vm.get_index(list, GcValue::Int(i))?;
+                if !sort_comp(vm, ai, pivot, comp)? {
+                    break;
+                }
+                if i == up - 1 {
+                    return Err(VmError::runtime(
+                        "invalid order function for sorting".to_string(),
+                    ));
+                }
+            }
+            loop {
+                j -= 1;
+                let aj = vm.get_index(list, GcValue::Int(j))?;
+                if !sort_comp(vm, pivot, aj, comp)? {
+                    break;
+                }
+                if j == lo {
+                    return Err(VmError::runtime(
+                        "invalid order function for sorting".to_string(),
+                    ));
+                }
+            }
+            if j < i {
+                break;
+            }
+            let vi = vm.get_index(list, GcValue::Int(i))?;
+            let vj = vm.get_index(list, GcValue::Int(j))?;
+            vm.set_index(list, GcValue::Int(i), vj)?;
+            vm.set_index(list, GcValue::Int(j), vi)?;
+        }
+
+        // Restore pivot to final position `i`
+        let vi = vm.get_index(list, GcValue::Int(i))?;
+        vm.set_index(list, GcValue::Int(up - 1), vi)?;
+        vm.set_index(list, GcValue::Int(i), pivot)?;
+
+        // Recurse on smaller partition, loop on larger
+        if i - lo < up - i {
+            aux_sort(vm, list, lo, i - 1, comp)?;
+            lo = i + 1;
+        } else {
+            aux_sort(vm, list, i + 1, up, comp)?;
+            up = i - 1;
+        }
+    }
+    Ok(())
+}

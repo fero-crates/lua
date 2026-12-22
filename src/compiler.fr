@@ -1,0 +1,2093 @@
+//! AST-to-bytecode compiler for Lua 5.4 supporting lexical scoping, upvalues,
+//! `<const>` immutability, `<close>` to-be-closed cleanup, `goto`/`::label::`
+//! visibility validation, multi-returns, varargs, and tail calls.
+
+use crate::{
+    ast::{
+        BinOp, Expr, ExprKind, FuncBody, LocalAttr, LocalName, Stmt, StmtKind, TableField, UnOp,
+    },
+    bytecode::{ConstValue, MULTRET, Op, Proto, UpvalueDesc},
+    error::{LuaError, LuaResult},
+};
+
+/// Compiles a parsed top-level Lua 5.4 chunk into a [`Proto`].
+/// The top-level chunk receives `_ENV` as upvalue 0 and accepts varargs (`...`).
+pub(crate) fn compile_chunk(stmts: &[Stmt], source: &str) -> LuaResult<Proto> {
+    let mut compiler = Compiler::new(source);
+    // Chunk top-level prototype: `_ENV` is upvalue 0, vararg enabled
+    compiler.push_func("main".to_string(), 1, true);
+    compiler.current_mut().upvalues.push(UpvalueDesc {
+        in_stack: true,
+        index: 0,
+    });
+    compiler
+        .current_mut()
+        .upvalue_names
+        .push("_ENV".to_string());
+    compiler.current_mut().upvalue_const.push(false);
+
+    compiler.compile_block(stmts, false)?;
+    compiler.finish_func(1)
+}
+
+#[derive(Clone)]
+struct LocalVar {
+    name: String,
+    reg: u16,
+    scope_depth: usize,
+    attr: LocalAttr,
+    captured: bool,
+}
+
+#[derive(Clone)]
+struct LoopInfo {
+    scope_depth: usize,
+    base_reg: u16,
+    has_close_or_captured: bool,
+    break_jumps: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct LabelInfo {
+    name: String,
+    pc: usize,
+    scope_depth: usize,
+    num_locals: usize,
+    base_reg: u16,
+    line: u32,
+}
+
+#[derive(Clone)]
+struct PendingGoto {
+    name: String,
+    jump_pc: usize,
+    close_pc: Option<usize>,
+    scope_depth: usize,
+    num_locals: usize,
+    base_reg: u16,
+    line: u32,
+}
+
+struct FuncState {
+    name: String,
+    line_defined: u32,
+    num_params: u16,
+    is_vararg: bool,
+    code: Vec<Op>,
+    lines: Vec<u32>,
+    constants: Vec<ConstValue>,
+    upvalues: Vec<UpvalueDesc>,
+    upvalue_names: Vec<String>,
+    upvalue_const: Vec<bool>,
+    protos: Vec<Proto>,
+    locals: Vec<LocalVar>,
+    scope_depth: usize,
+    free_reg: u16,
+    max_stack: u16,
+    loops: Vec<LoopInfo>,
+    labels: Vec<LabelInfo>,
+    pending_gotos: Vec<PendingGoto>,
+}
+
+impl FuncState {
+    fn new(name: String, line_defined: u32, is_vararg: bool) -> FuncState {
+        FuncState {
+            name,
+            line_defined,
+            num_params: 0,
+            is_vararg,
+            code: Vec::new(),
+            lines: Vec::new(),
+            constants: Vec::new(),
+            upvalues: Vec::new(),
+            upvalue_names: Vec::new(),
+            upvalue_const: Vec::new(),
+            protos: Vec::new(),
+            locals: Vec::new(),
+            scope_depth: 0,
+            free_reg: 0,
+            max_stack: 2,
+            loops: Vec::new(),
+            labels: Vec::new(),
+            pending_gotos: Vec::new(),
+        }
+    }
+
+    fn alloc_reg(&mut self) -> u16 {
+        let r = self.free_reg;
+        self.free_reg += 1;
+        if self.free_reg > self.max_stack {
+            self.max_stack = self.free_reg;
+        }
+        r
+    }
+
+    fn reserve_regs(&mut self, n: u16) -> u16 {
+        let base = self.free_reg;
+        self.free_reg += n;
+        if self.free_reg > self.max_stack {
+            self.max_stack = self.free_reg;
+        }
+        base
+    }
+
+    fn ensure_max_reg(&mut self, reg: u16) {
+        let needed = reg.saturating_add(1);
+        if needed > self.max_stack {
+            self.max_stack = needed;
+        }
+    }
+
+    fn emit(&mut self, op: Op, line: u32) -> usize {
+        let pc = self.code.len();
+        self.code.push(op);
+        self.lines.push(line);
+        pc
+    }
+
+    fn add_const(&mut self, val: ConstValue) -> u32 {
+        // Deduplicate simple constants
+        for (i, existing) in self.constants.iter().enumerate() {
+            let same = match (existing, &val) {
+                (ConstValue::Nil, ConstValue::Nil) => true,
+                (ConstValue::Bool(a), ConstValue::Bool(b)) => a == b,
+                (ConstValue::Int(a), ConstValue::Int(b)) => a == b,
+                (ConstValue::Float(a), ConstValue::Float(b)) => a.to_bits() == b.to_bits(),
+                (ConstValue::Str(a), ConstValue::Str(b)) => a == b,
+                _ => false,
+            };
+            if same {
+                return i as u32;
+            }
+        }
+        let idx = self.constants.len() as u32;
+        self.constants.push(val);
+        idx
+    }
+
+    fn add_str_const(&mut self, s: &str) -> u32 {
+        self.add_const(ConstValue::Str(s.as_bytes().to_vec()))
+    }
+
+    fn has_active_tbc(&self) -> bool {
+        self.locals.iter().any(|l| l.attr == LocalAttr::Close)
+    }
+
+    fn scope_needs_close(&self, from_local_idx: usize) -> bool {
+        self.locals[from_local_idx..]
+            .iter()
+            .any(|l| l.captured || l.attr == LocalAttr::Close)
+    }
+}
+
+enum ResolvedVar {
+    Local { reg: u16, is_const: bool },
+    Upval { idx: u16, is_const: bool },
+    Global { env_upval: u16, name: String },
+    EnvLocal { env_reg: u16, name: String },
+}
+
+struct Compiler {
+    source: String,
+    funcs: Vec<FuncState>,
+}
+
+impl Compiler {
+    fn new(source: &str) -> Compiler {
+        Compiler {
+            source: source.to_string(),
+            funcs: Vec::new(),
+        }
+    }
+
+    fn err(&self, line: u32, msg: String) -> LuaError {
+        LuaError::syntax(&self.source, line, msg)
+    }
+
+    fn push_func(&mut self, name: String, line: u32, is_vararg: bool) {
+        self.funcs.push(FuncState::new(name, line, is_vararg));
+    }
+
+    fn current(&self) -> &FuncState {
+        self.funcs.last().expect("active FuncState")
+    }
+
+    fn current_mut(&mut self) -> &mut FuncState {
+        self.funcs.last_mut().expect("active FuncState")
+    }
+
+    fn finish_func(&mut self, end_line: u32) -> LuaResult<Proto> {
+        self.resolve_gotos_for_scope(0)?;
+        if !self.current().pending_gotos.is_empty() {
+            let g = self.current().pending_gotos[0].clone();
+            return Err(self.err(g.line, format!("no visible label '{}' for <goto>", g.name)));
+        }
+        let needs_close = self.current().scope_needs_close(0);
+        if needs_close {
+            self.current_mut().emit(Op::Close { from_reg: 0 }, end_line);
+        }
+        self.current_mut()
+            .emit(Op::Return { start: 0, count: 0 }, end_line);
+
+        let fs = self.funcs.pop().expect("active FuncState");
+        Ok(Proto {
+            source: self.source.clone(),
+            name: fs.name,
+            line_defined: fs.line_defined,
+            num_params: fs.num_params,
+            is_vararg: fs.is_vararg,
+            max_stack: fs.max_stack,
+            code: fs.code,
+            fast_code: Vec::new(),
+            lines: fs.lines,
+            constants: fs.constants,
+            gc_consts: Vec::new(),
+            upvalues: fs.upvalues,
+            upvalue_names: fs.upvalue_names,
+            protos: fs.protos,
+            child_protos: Vec::new(),
+        })
+    }
+
+    fn enter_scope(&mut self) {
+        self.current_mut().scope_depth += 1;
+    }
+
+    fn leave_scope(&mut self, line: u32) -> LuaResult<()> {
+        let depth = self.current().scope_depth;
+        let cur_pc = self.current().code.len();
+        let first_idx = self
+            .current()
+            .locals
+            .iter()
+            .position(|l| l.scope_depth >= depth)
+            .unwrap_or_else(|| self.current().locals.len());
+
+        // Per Lua 5.4 spec, a label at the very end of a block (no statements after it)
+        // does NOT keep block-local variables in scope, so gotos may jump over them to it.
+        let end_base_reg = if first_idx > 0 {
+            self.current().locals[first_idx - 1].reg + 1
+        } else {
+            0
+        };
+        for lbl in self.current_mut().labels.iter_mut() {
+            if lbl.scope_depth == depth && lbl.pc == cur_pc {
+                lbl.num_locals = first_idx;
+                lbl.base_reg = end_base_reg;
+            }
+        }
+
+        self.resolve_gotos_for_scope(depth)?;
+
+        // Drop labels declared inside this closing scope
+        self.current_mut().labels.retain(|l| l.scope_depth < depth);
+
+        let base_reg = if first_idx < self.current().locals.len() {
+            self.current().locals[first_idx].reg
+        } else {
+            self.current().free_reg
+        };
+
+        let needs_close = self.current().scope_needs_close(first_idx);
+        if needs_close {
+            self.current_mut()
+                .emit(Op::Close { from_reg: base_reg }, line);
+        }
+
+        // Truncate locals and reclaim registers
+        self.current_mut().locals.truncate(first_idx);
+        let new_free = self.current().locals.last().map_or(0, |l| l.reg + 1);
+        self.current_mut().free_reg = new_free;
+        self.current_mut().scope_depth -= 1;
+
+        // Reduce remaining unresolved gotos' scope depth to the parent scope
+        let new_depth = self.current().scope_depth;
+        let cur_locals = self.current().locals.len();
+        for g in self.current_mut().pending_gotos.iter_mut() {
+            if g.scope_depth > new_depth {
+                g.scope_depth = new_depth;
+                if g.num_locals > cur_locals {
+                    g.num_locals = cur_locals;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_gotos_for_scope(&mut self, depth: usize) -> LuaResult<()> {
+        let mut remaining = Vec::new();
+        let pending = std::mem::take(&mut self.current_mut().pending_gotos);
+        let labels = self.current().labels.clone();
+
+        for g in pending {
+            if g.scope_depth < depth {
+                remaining.push(g);
+                continue;
+            }
+            // Find matching label in visible scope (same or enclosing scope)
+            let found = labels
+                .iter()
+                .rev()
+                .find(|l| l.name == g.name && l.scope_depth <= g.scope_depth);
+
+            if let Some(lbl) = found {
+                // Lua 5.4 rule: cannot jump into the scope of a local variable
+                if lbl.num_locals > g.num_locals {
+                    let var_name = self
+                        .current()
+                        .locals
+                        .get(g.num_locals)
+                        .map_or("<local>".to_string(), |l| l.name.clone());
+                    return Err(self.err(
+                        g.line,
+                        format!(
+                            "<goto {}> jumps into the scope of local '{}'",
+                            g.name, var_name
+                        ),
+                    ));
+                }
+                if let Some(close_pc) = g.close_pc {
+                    if g.base_reg > lbl.base_reg {
+                        self.current_mut().code[close_pc] = Op::Close {
+                            from_reg: lbl.base_reg,
+                        };
+                    }
+                }
+                self.current_mut().code[g.jump_pc] = Op::Jump {
+                    target: lbl.pc as u32,
+                };
+            } else {
+                remaining.push(g);
+            }
+        }
+        self.current_mut().pending_gotos = remaining;
+        Ok(())
+    }
+
+    fn resolve_var_in(&mut self, func_idx: usize, name: &str) -> Option<(bool, u16, bool)> {
+        // Search locals in `func_idx` from newest to oldest
+        for local in self.funcs[func_idx].locals.iter().rev() {
+            if local.name == name {
+                let is_const = local.attr != LocalAttr::None;
+                return Some((true, local.reg, is_const));
+            }
+        }
+        // Search existing upvalues in `func_idx`
+        for (i, uv_name) in self.funcs[func_idx].upvalue_names.iter().enumerate() {
+            if uv_name == name {
+                let is_const = self.funcs[func_idx].upvalue_const[i];
+                return Some((false, i as u16, is_const));
+            }
+        }
+        // Recursively search parent function
+        if func_idx == 0 {
+            return None;
+        }
+        let parent_idx = func_idx - 1;
+        let (in_parent_stack, parent_slot, is_const) = self.resolve_var_in(parent_idx, name)?;
+        if in_parent_stack {
+            // Mark parent local as captured so upvalues get closed when scope exits
+            for local in self.funcs[parent_idx].locals.iter_mut().rev() {
+                if local.reg == parent_slot {
+                    local.captured = true;
+                    break;
+                }
+            }
+        }
+        let uv_idx = self.funcs[func_idx].upvalues.len() as u16;
+        self.funcs[func_idx].upvalues.push(UpvalueDesc {
+            in_stack: in_parent_stack,
+            index: parent_slot,
+        });
+        self.funcs[func_idx].upvalue_names.push(name.to_string());
+        self.funcs[func_idx].upvalue_const.push(is_const);
+        Some((false, uv_idx, is_const))
+    }
+
+    fn resolve_var(&mut self, name: &str) -> ResolvedVar {
+        let top = self.funcs.len() - 1;
+        if let Some((is_local, slot, is_const)) = self.resolve_var_in(top, name) {
+            if is_local {
+                return ResolvedVar::Local {
+                    reg: slot,
+                    is_const,
+                };
+            } else {
+                return ResolvedVar::Upval {
+                    idx: slot,
+                    is_const,
+                };
+            }
+        }
+        // Global access via `_ENV`
+        if let Some((is_local, slot, _)) = self.resolve_var_in(top, "_ENV") {
+            if is_local {
+                ResolvedVar::EnvLocal {
+                    env_reg: slot,
+                    name: name.to_string(),
+                }
+            } else {
+                ResolvedVar::Global {
+                    env_upval: slot,
+                    name: name.to_string(),
+                }
+            }
+        } else {
+            ResolvedVar::Global {
+                env_upval: 0,
+                name: name.to_string(),
+            }
+        }
+    }
+
+    fn declare_local(&mut self, name: String, reg: u16, attr: LocalAttr) {
+        let depth = self.current().scope_depth;
+        self.current_mut().locals.push(LocalVar {
+            name,
+            reg,
+            scope_depth: depth,
+            attr,
+            captured: false,
+        });
+    }
+
+    fn compile_block(&mut self, stmts: &[Stmt], new_scope: bool) -> LuaResult<()> {
+        if new_scope {
+            self.enter_scope();
+        }
+        let last_line = stmts.last().map_or(1, |s| s.line);
+        for stmt in stmts {
+            self.compile_stmt(stmt)?;
+        }
+        if new_scope {
+            self.leave_scope(last_line)?;
+        }
+        Ok(())
+    }
+
+    fn compile_stmt(&mut self, stmt: &Stmt) -> LuaResult<()> {
+        let saved_free = self.current().free_reg;
+        match &stmt.kind {
+            StmtKind::Block(body) => {
+                self.compile_block(body, true)?;
+            }
+            StmtKind::Local { names, values } => {
+                self.compile_local_decl(names, values, stmt.line)?;
+                return Ok(());
+            }
+            StmtKind::LocalFunc { name, body } => {
+                let reg = self.current_mut().alloc_reg();
+                // Declare before compiling body so recursive calls capture it
+                self.declare_local(name.clone(), reg, LocalAttr::None);
+                self.compile_func_expr(body, name.clone(), reg)?;
+                return Ok(());
+            }
+            StmtKind::Assign { targets, values } => {
+                self.compile_assign(targets, values, stmt.line)?;
+            }
+            StmtKind::FuncDecl { target, body } => {
+                let fn_name = expr_func_name(target);
+                let val_reg = self.current_mut().alloc_reg();
+                self.compile_func_expr(body, fn_name, val_reg)?;
+                self.compile_store_lvalue(target, val_reg, stmt.line)?;
+            }
+            StmtKind::Call(expr) => {
+                let dst = self.current_mut().alloc_reg();
+                self.compile_call_expr(expr, dst, 0)?;
+            }
+            StmtKind::If {
+                branches,
+                else_body,
+            } => {
+                self.compile_if(branches, else_body.as_deref(), stmt.line)?;
+            }
+            StmtKind::While { cond, body } => {
+                self.compile_while(cond, body, stmt.line)?;
+            }
+            StmtKind::Repeat { body, cond } => {
+                self.compile_repeat(body, cond, stmt.line)?;
+            }
+            StmtKind::ForNum {
+                var,
+                start,
+                limit,
+                step,
+                body,
+            } => {
+                self.compile_for_num(var, start, limit, step.as_ref(), body, stmt.line)?;
+            }
+            StmtKind::ForIn { vars, iters, body } => {
+                self.compile_for_in(vars, iters, body, stmt.line)?;
+            }
+            StmtKind::Return(values) => {
+                self.compile_return(values, stmt.line)?;
+            }
+            StmtKind::Break => {
+                self.compile_break(stmt.line)?;
+            }
+            StmtKind::Label(name) => {
+                self.compile_label(name, stmt.line)?;
+            }
+            StmtKind::Goto(name) => {
+                self.compile_goto(name, stmt.line)?;
+            }
+        }
+        self.current_mut().free_reg = saved_free;
+        Ok(())
+    }
+
+    fn compile_local_decl(
+        &mut self,
+        names: &[LocalName],
+        values: &[Expr],
+        line: u32,
+    ) -> LuaResult<()> {
+        let nvars = names.len();
+        let base = self.current().free_reg;
+
+        // Evaluate all RHS expressions BEFORE declaring the new locals in scope
+        if values.is_empty() {
+            let _ = self.current_mut().reserve_regs(nvars as u16);
+            self.current_mut().emit(
+                Op::LoadNil {
+                    dst: base,
+                    count: nvars as u16,
+                },
+                line,
+            );
+        } else {
+            self.compile_expr_list_into(values, base, nvars, line)?;
+        }
+
+        // Now bind all locals and mark `<close>` variables
+        self.current_mut().free_reg = base + nvars as u16;
+        let max_needed = base + nvars as u16;
+        if max_needed > self.current().max_stack {
+            self.current_mut().max_stack = max_needed;
+        }
+        for (i, ln) in names.iter().enumerate() {
+            let reg = base + i as u16;
+            self.declare_local(ln.name.clone(), reg, ln.attr);
+            if ln.attr == LocalAttr::Close {
+                self.current_mut().emit(Op::MarkTbc { reg }, line);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_assign(&mut self, targets: &[Expr], values: &[Expr], line: u32) -> LuaResult<()> {
+        // Fast path: single assignment to a non-const local (`x = x + i`, `x = expr`)
+        if targets.len() == 1 && values.len() == 1 {
+            if let ExprKind::Var(name) = &targets[0].kind {
+                if let ResolvedVar::Local { reg, is_const } = self.resolve_var(name) {
+                    if !is_const && is_direct_dst_safe(&values[0]) {
+                        self.compile_expr_into(&values[0], reg)?;
+                        return Ok(());
+                    }
+                }
+            }
+            if let ExprKind::Index { table, key } = &targets[0].kind {
+                if is_pure_local_or_lit(table)
+                    && is_pure_local_or_lit(key)
+                    && is_pure_expr(&values[0])
+                {
+                    let tbl_reg = self.compile_expr_reg(table)?;
+                    let key_reg = self.compile_expr_reg(key)?;
+                    let val_reg = self.compile_expr_reg(&values[0])?;
+                    self.current_mut().emit(
+                        Op::SetTable {
+                            table: tbl_reg,
+                            key: key_reg,
+                            val: val_reg,
+                        },
+                        targets[0].line,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        // Pre-evaluate table & key registers for indexed targets (left-to-right, Lua 5.4 order)
+        enum TargetPlan {
+            Var(String, u32),
+            Field {
+                tbl_reg: u16,
+                name: String,
+                line: u32,
+            },
+            Index {
+                tbl_reg: u16,
+                key_reg: u16,
+                line: u32,
+            },
+        }
+
+        let mut plans = Vec::with_capacity(targets.len());
+        for t in targets {
+            match &t.kind {
+                ExprKind::Var(name) => {
+                    plans.push(TargetPlan::Var(name.clone(), t.line));
+                }
+                ExprKind::Field { table, name } => {
+                    let tbl_reg = self.current_mut().alloc_reg();
+                    self.compile_expr_into(table, tbl_reg)?;
+                    plans.push(TargetPlan::Field {
+                        tbl_reg,
+                        name: name.clone(),
+                        line: t.line,
+                    });
+                }
+                ExprKind::Index { table, key } => {
+                    let tbl_reg = self.current_mut().alloc_reg();
+                    self.compile_expr_into(table, tbl_reg)?;
+                    let key_reg = self.current_mut().alloc_reg();
+                    self.compile_expr_into(key, key_reg)?;
+                    plans.push(TargetPlan::Index {
+                        tbl_reg,
+                        key_reg,
+                        line: t.line,
+                    });
+                }
+                _ => return Err(self.err(t.line, "invalid assignment target".to_string())),
+            }
+        }
+
+        // Evaluate all RHS values into contiguous temporary registers
+        let ntargets = targets.len();
+        let val_base = self.current().free_reg;
+        self.compile_expr_list_into(values, val_base, ntargets, line)?;
+
+        // Store right-to-left (Lua 5.4 spec for multiple assignment!)
+        for i in (0..ntargets).rev() {
+            let vreg = val_base + i as u16;
+            match &plans[i] {
+                TargetPlan::Var(name, tline) => {
+                    self.compile_store_var(name, vreg, *tline)?;
+                }
+                TargetPlan::Field {
+                    tbl_reg,
+                    name,
+                    line: tline,
+                } => {
+                    let k = self.current_mut().add_str_const(name);
+                    self.current_mut().emit(
+                        Op::SetField {
+                            table: *tbl_reg,
+                            key_const: k,
+                            val: vreg,
+                        },
+                        *tline,
+                    );
+                }
+                TargetPlan::Index {
+                    tbl_reg,
+                    key_reg,
+                    line: tline,
+                } => {
+                    self.current_mut().emit(
+                        Op::SetTable {
+                            table: *tbl_reg,
+                            key: *key_reg,
+                            val: vreg,
+                        },
+                        *tline,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_store_lvalue(&mut self, target: &Expr, val_reg: u16, line: u32) -> LuaResult<()> {
+        match &target.kind {
+            ExprKind::Var(name) => self.compile_store_var(name, val_reg, line),
+            ExprKind::Field { table, name } => {
+                let tbl_reg = self.current_mut().alloc_reg();
+                self.compile_expr_into(table, tbl_reg)?;
+                let k = self.current_mut().add_str_const(name);
+                self.current_mut().emit(
+                    Op::SetField {
+                        table: tbl_reg,
+                        key_const: k,
+                        val: val_reg,
+                    },
+                    line,
+                );
+                Ok(())
+            }
+            ExprKind::Index { table, key } => {
+                let tbl_reg = self.current_mut().alloc_reg();
+                self.compile_expr_into(table, tbl_reg)?;
+                let key_reg = self.current_mut().alloc_reg();
+                self.compile_expr_into(key, key_reg)?;
+                self.current_mut().emit(
+                    Op::SetTable {
+                        table: tbl_reg,
+                        key: key_reg,
+                        val: val_reg,
+                    },
+                    line,
+                );
+                Ok(())
+            }
+            _ => Err(self.err(line, "invalid assignment target".to_string())),
+        }
+    }
+
+    fn compile_store_var(&mut self, name: &str, val_reg: u16, line: u32) -> LuaResult<()> {
+        match self.resolve_var(name) {
+            ResolvedVar::Local { reg, is_const } => {
+                if is_const {
+                    return Err(self.err(
+                        line,
+                        format!("attempt to assign to const variable '{}'", name),
+                    ));
+                }
+                if reg != val_reg {
+                    self.current_mut().emit(
+                        Op::Move {
+                            dst: reg,
+                            src: val_reg,
+                        },
+                        line,
+                    );
+                }
+            }
+            ResolvedVar::Upval { idx, is_const } => {
+                if is_const {
+                    return Err(self.err(
+                        line,
+                        format!("attempt to assign to const variable '{}'", name),
+                    ));
+                }
+                self.current_mut()
+                    .emit(Op::SetUpval { idx, src: val_reg }, line);
+            }
+            ResolvedVar::Global { env_upval, name } => {
+                let k = self.current_mut().add_str_const(&name);
+                self.current_mut().emit(
+                    Op::SetTabUp {
+                        upval: env_upval,
+                        key_const: k,
+                        val: val_reg,
+                    },
+                    line,
+                );
+            }
+            ResolvedVar::EnvLocal { env_reg, name } => {
+                let k = self.current_mut().add_str_const(&name);
+                self.current_mut().emit(
+                    Op::SetField {
+                        table: env_reg,
+                        key_const: k,
+                        val: val_reg,
+                    },
+                    line,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_if(
+        &mut self,
+        branches: &[(Expr, Vec<Stmt>)],
+        else_body: Option<&[Stmt]>,
+        line: u32,
+    ) -> LuaResult<()> {
+        let mut end_jumps = Vec::new();
+        for (cond, body) in branches {
+            let skip_jmp = self.compile_jump_if_false(cond)?;
+
+            self.compile_block(body, true)?;
+            let end_jmp = self.current_mut().emit(Op::Jump { target: 0 }, line);
+            end_jumps.push(end_jmp);
+
+            let next_pc = self.current().code.len() as u32;
+            self.patch_jump(skip_jmp, next_pc);
+        }
+        if let Some(eb) = else_body {
+            self.compile_block(eb, true)?;
+        }
+        let end_pc = self.current().code.len() as u32;
+        for jmp in end_jumps {
+            self.current_mut().code[jmp] = Op::Jump { target: end_pc };
+        }
+        Ok(())
+    }
+
+    fn compile_jump_if_false(&mut self, cond: &Expr) -> LuaResult<usize> {
+        if let ExprKind::Binary { op, left, right } = &cond.kind {
+            if matches!(op, BinOp::Lt | BinOp::Le) {
+                if let ExprKind::Int(imm) = right.kind {
+                    if imm >= (i32::MIN as i64) && imm <= (i32::MAX as i64) {
+                        let saved = self.current().free_reg;
+                        let lhs = self.compile_expr_reg(left)?;
+                        let pc = if *op == BinOp::Lt {
+                            self.current_mut().emit(
+                                Op::JumpIfGeImm {
+                                    lhs,
+                                    imm: imm as i32,
+                                    target: 0,
+                                },
+                                cond.line,
+                            )
+                        } else {
+                            self.current_mut().emit(
+                                Op::JumpIfGtImm {
+                                    lhs,
+                                    imm: imm as i32,
+                                    target: 0,
+                                },
+                                cond.line,
+                            )
+                        };
+                        self.current_mut().free_reg = saved;
+                        return Ok(pc);
+                    }
+                }
+            }
+        }
+        let cond_reg = self.current_mut().alloc_reg();
+        self.compile_expr_into(cond, cond_reg)?;
+        let skip_jmp = self.current_mut().emit(
+            Op::JumpIfFalse {
+                reg: cond_reg,
+                target: 0,
+            },
+            cond.line,
+        );
+        self.current_mut().free_reg = cond_reg;
+        Ok(skip_jmp)
+    }
+
+    fn patch_jump(&mut self, pc: usize, target: u32) {
+        let patched = match self.current().code[pc] {
+            Op::Jump { .. } => Op::Jump { target },
+            Op::JumpIfFalse { reg, .. } => Op::JumpIfFalse { reg, target },
+            Op::JumpIfTrue { reg, .. } => Op::JumpIfTrue { reg, target },
+            Op::JumpIfGeImm { lhs, imm, .. } => Op::JumpIfGeImm { lhs, imm, target },
+            Op::JumpIfGtImm { lhs, imm, .. } => Op::JumpIfGtImm { lhs, imm, target },
+            other => other,
+        };
+        self.current_mut().code[pc] = patched;
+    }
+
+    fn compile_expr_reg(&mut self, expr: &Expr) -> LuaResult<u16> {
+        if let ExprKind::Var(name) = &expr.kind {
+            if let ResolvedVar::Local { reg, .. } = self.resolve_var(name) {
+                return Ok(reg);
+            }
+        }
+        let r = self.current_mut().alloc_reg();
+        self.compile_expr_into(expr, r)?;
+        Ok(r)
+    }
+
+    fn compile_while(&mut self, cond: &Expr, body: &[Stmt], line: u32) -> LuaResult<()> {
+        let loop_start = self.current().code.len() as u32;
+        let exit_jmp = self.compile_jump_if_false(cond)?;
+
+        let scope_depth = self.current().scope_depth;
+        let base_reg = self.current().free_reg;
+        self.current_mut().loops.push(LoopInfo {
+            scope_depth,
+            base_reg,
+            has_close_or_captured: false,
+            break_jumps: Vec::new(),
+        });
+
+        self.compile_block(body, true)?;
+        self.current_mut()
+            .emit(Op::Jump { target: loop_start }, line);
+
+        let end_pc = self.current().code.len() as u32;
+        self.patch_jump(exit_jmp, end_pc);
+        let loop_info = self.current_mut().loops.pop().expect("loop info");
+        for bj in loop_info.break_jumps {
+            self.current_mut().code[bj] = Op::Jump { target: end_pc };
+        }
+        Ok(())
+    }
+
+    fn compile_repeat(&mut self, body: &[Stmt], cond: &Expr, line: u32) -> LuaResult<()> {
+        let loop_start = self.current().code.len() as u32;
+        let scope_depth = self.current().scope_depth;
+        let base_reg = self.current().free_reg;
+
+        self.current_mut().loops.push(LoopInfo {
+            scope_depth,
+            base_reg,
+            has_close_or_captured: false,
+            break_jumps: Vec::new(),
+        });
+
+        // In Lua, `until cond` CAN see locals declared inside `repeat` body!
+        self.enter_scope();
+        for s in body {
+            self.compile_stmt(s)?;
+        }
+        let cond_reg = self.current_mut().alloc_reg();
+        self.compile_expr_into(cond, cond_reg)?;
+        // Close upvalues/TBC of repeat body before looping back or exiting
+        let cond_save = cond_reg;
+        let depth = self.current().scope_depth;
+        let first_idx = self
+            .current()
+            .locals
+            .iter()
+            .position(|l| l.scope_depth >= depth)
+            .unwrap_or_else(|| self.current().locals.len());
+        let needs_close = self.current().scope_needs_close(first_idx);
+        let close_base = if first_idx < self.current().locals.len() {
+            self.current().locals[first_idx].reg
+        } else {
+            base_reg
+        };
+        if needs_close {
+            // Move cond result below close_base? Actually Close only closes upvalues/TBC,
+            // it does not clobber registers! Still, let's close BEFORE jumping back.
+            self.current_mut().emit(
+                Op::Close {
+                    from_reg: close_base,
+                },
+                cond.line,
+            );
+        }
+        self.current_mut().emit(
+            Op::JumpIfFalse {
+                reg: cond_save,
+                target: loop_start,
+            },
+            line,
+        );
+        self.leave_scope(cond.line)?;
+
+        let end_pc = self.current().code.len() as u32;
+        let loop_info = self.current_mut().loops.pop().expect("loop info");
+        for bj in loop_info.break_jumps {
+            self.current_mut().code[bj] = Op::Jump { target: end_pc };
+        }
+        Ok(())
+    }
+
+    fn compile_for_num(
+        &mut self,
+        var: &str,
+        start: &Expr,
+        limit: &Expr,
+        step: Option<&Expr>,
+        body: &[Stmt],
+        line: u32,
+    ) -> LuaResult<()> {
+        self.enter_scope();
+        let base = self.current_mut().reserve_regs(4);
+        // Evaluate start, limit, step into base, base+1, base+2
+        self.compile_expr_into(start, base)?;
+        self.compile_expr_into(limit, base + 1)?;
+        if let Some(st) = step {
+            self.compile_expr_into(st, base + 2)?;
+        } else {
+            self.current_mut().emit(
+                Op::LoadInt {
+                    dst: base + 2,
+                    value: 1,
+                },
+                line,
+            );
+        }
+
+        // Hidden internal loop registers + visible `<const>` loop variable at base+3
+        self.declare_local("(for state)".to_string(), base, LocalAttr::None);
+        self.declare_local("(for limit)".to_string(), base + 1, LocalAttr::None);
+        self.declare_local("(for step)".to_string(), base + 2, LocalAttr::None);
+
+        let prep_pc = self.current_mut().emit(
+            Op::ForPrep {
+                base,
+                exit_target: 0,
+            },
+            line,
+        );
+
+        let body_start = self.current().code.len() as u32;
+        let loop_scope = self.current().scope_depth;
+        self.current_mut().loops.push(LoopInfo {
+            scope_depth: loop_scope,
+            base_reg: base,
+            has_close_or_captured: false,
+            break_jumps: Vec::new(),
+        });
+
+        let fast_step1 = step.is_none() && !body_mutates_or_captures_var(body, var);
+
+        // Body runs in inner scope so each iteration closes captured loop var!
+        self.enter_scope();
+        let var_reg = if fast_step1 { base } else { base + 3 };
+        self.declare_local(var.to_string(), var_reg, LocalAttr::None);
+        self.current_mut().free_reg = base + 4;
+        for s in body {
+            self.compile_stmt(s)?;
+        }
+        self.leave_scope(line)?;
+
+        let loop_op = if fast_step1 {
+            Op::ForLoopStep1 {
+                base,
+                body_target: body_start,
+            }
+        } else {
+            Op::ForLoop {
+                base,
+                body_target: body_start,
+            }
+        };
+        self.current_mut().emit(loop_op, line);
+
+        let exit_pc = self.current().code.len() as u32;
+        self.current_mut().code[prep_pc] = Op::ForPrep {
+            base,
+            exit_target: exit_pc,
+        };
+        let loop_info = self.current_mut().loops.pop().expect("loop info");
+        for bj in loop_info.break_jumps {
+            self.current_mut().code[bj] = Op::Jump { target: exit_pc };
+        }
+        self.leave_scope(line)?;
+        Ok(())
+    }
+
+    fn compile_for_in(
+        &mut self,
+        vars: &[String],
+        iters: &[Expr],
+        body: &[Stmt],
+        line: u32,
+    ) -> LuaResult<()> {
+        self.enter_scope();
+        let base = self.current().free_reg;
+        // Evaluate iterator expressions into 4 control registers:
+        // base = iterator fn, base+1 = state, base+2 = control var, base+3 = to-be-closed var
+        self.compile_expr_list_into(iters, base, 4, line)?;
+        self.current_mut().free_reg = base + 4;
+        self.current_mut()
+            .ensure_max_reg(base + 4 + vars.len() as u16);
+
+        self.declare_local("(for generator)".to_string(), base, LocalAttr::None);
+        self.declare_local("(for state)".to_string(), base + 1, LocalAttr::None);
+        self.declare_local("(for control)".to_string(), base + 2, LocalAttr::None);
+        self.declare_local("(for closing)".to_string(), base + 3, LocalAttr::Close);
+        self.current_mut().emit(Op::TForPrep { base }, line);
+
+        let jump_to_call = self.current_mut().emit(Op::Jump { target: 0 }, line);
+        let body_start = self.current().code.len() as u32;
+
+        let loop_scope = self.current().scope_depth;
+        self.current_mut().loops.push(LoopInfo {
+            scope_depth: loop_scope,
+            base_reg: base + 4,
+            has_close_or_captured: false,
+            break_jumps: Vec::new(),
+        });
+
+        self.enter_scope();
+        let _ = self.current_mut().reserve_regs(vars.len() as u16);
+        for (i, v) in vars.iter().enumerate() {
+            self.declare_local(v.clone(), base + 4 + i as u16, LocalAttr::None);
+        }
+        for s in body {
+            self.compile_stmt(s)?;
+        }
+        self.leave_scope(line)?;
+
+        let tfor_call_pc = self.current().code.len() as u32;
+        self.current_mut().code[jump_to_call] = Op::Jump {
+            target: tfor_call_pc,
+        };
+        self.current_mut().emit(
+            Op::TForCall {
+                base,
+                nvars: vars.len() as u16,
+            },
+            line,
+        );
+        self.current_mut().emit(
+            Op::TForLoop {
+                base,
+                body_target: body_start,
+            },
+            line,
+        );
+
+        let exit_pc = self.current().code.len() as u32;
+        let loop_info = self.current_mut().loops.pop().expect("loop info");
+        for bj in loop_info.break_jumps {
+            self.current_mut().code[bj] = Op::Jump { target: exit_pc };
+        }
+        // Leaving outer scope closes the `(for closing)` to-be-closed variable at `base + 3`!
+        self.leave_scope(line)?;
+        Ok(())
+    }
+
+    fn compile_return(&mut self, values: &[Expr], line: u32) -> LuaResult<()> {
+        if values.is_empty() {
+            if self.current().scope_needs_close(0) {
+                self.current_mut().emit(Op::Close { from_reg: 0 }, line);
+            }
+            self.current_mut()
+                .emit(Op::Return { start: 0, count: 0 }, line);
+            return Ok(());
+        }
+
+        // Tail-call optimization: `return f(...)` with no active `<close>` variables
+        if values.len() == 1
+            && !self.current().has_active_tbc()
+            && matches!(
+                values[0].kind,
+                ExprKind::Call { .. } | ExprKind::MethodCall { .. }
+            )
+        {
+            let base = self.current().free_reg;
+            self.compile_tail_call(&values[0], base)?;
+            return Ok(());
+        }
+
+        // Fast path: `return local_var` with no closing needed
+        if values.len() == 1 && !self.current().scope_needs_close(0) {
+            if let ExprKind::Var(name) = &values[0].kind {
+                if let ResolvedVar::Local { reg, .. } = self.resolve_var(name) {
+                    self.current_mut().emit(
+                        Op::Return {
+                            start: reg,
+                            count: 1,
+                        },
+                        line,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
+        let start = self.current().free_reg;
+        let last_idx = values.len() - 1;
+        let last_is_multi = is_multret_expr(&values[last_idx]);
+
+        if last_is_multi {
+            for (i, expr) in values[..last_idx].iter().enumerate() {
+                let dst = start + i as u16;
+                self.current_mut().free_reg = dst + 1;
+                self.current_mut().ensure_max_reg(dst);
+                self.compile_expr_into(expr, dst)?;
+            }
+            let last_dst = start + last_idx as u16;
+            self.current_mut().free_reg = last_dst + 1;
+            self.current_mut().ensure_max_reg(last_dst);
+            self.compile_multret_expr(&values[last_idx], last_dst)?;
+            if self.current().scope_needs_close(0) {
+                self.current_mut().emit(Op::Close { from_reg: 0 }, line);
+            }
+            self.current_mut().emit(
+                Op::Return {
+                    start,
+                    count: MULTRET,
+                },
+                line,
+            );
+        } else {
+            for (i, expr) in values.iter().enumerate() {
+                let dst = start + i as u16;
+                self.current_mut().free_reg = dst + 1;
+                self.current_mut().ensure_max_reg(dst);
+                self.compile_expr_into(expr, dst)?;
+            }
+            if self.current().scope_needs_close(0) {
+                self.current_mut().emit(Op::Close { from_reg: 0 }, line);
+            }
+            self.current_mut().emit(
+                Op::Return {
+                    start,
+                    count: values.len() as u16,
+                },
+                line,
+            );
+        }
+        Ok(())
+    }
+
+    fn compile_break(&mut self, line: u32) -> LuaResult<()> {
+        let Some(loop_info) = self.current().loops.last().cloned() else {
+            return Err(self.err(line, "break outside loop".to_string()));
+        };
+        // Close any upvalues/TBC opened inside the loop body
+        let first_inner = self
+            .current()
+            .locals
+            .iter()
+            .position(|l| l.scope_depth > loop_info.scope_depth)
+            .unwrap_or_else(|| self.current().locals.len());
+        if self.current().scope_needs_close(first_inner) {
+            let from_reg = self.current().locals[first_inner].reg;
+            self.current_mut().emit(Op::Close { from_reg }, line);
+        }
+        let jmp = self.current_mut().emit(Op::Jump { target: 0 }, line);
+        self.current_mut()
+            .loops
+            .last_mut()
+            .expect("loop")
+            .break_jumps
+            .push(jmp);
+        Ok(())
+    }
+
+    fn compile_label(&mut self, name: &str, line: u32) -> LuaResult<()> {
+        let depth = self.current().scope_depth;
+        // Duplicate label in same or enclosing visible scope is a syntax error in Lua 5.4
+        for existing in self.current().labels.iter() {
+            if existing.name == name && existing.scope_depth <= depth {
+                return Err(self.err(
+                    line,
+                    format!(
+                        "label '{}' already defined on line {}",
+                        name, existing.line
+                    ),
+                ));
+            }
+        }
+        let pc = self.current().code.len();
+        let num_locals = self.current().locals.len();
+        let base_reg = self.current().locals.last().map_or(0, |l| l.reg + 1);
+        self.current_mut().labels.push(LabelInfo {
+            name: name.to_string(),
+            pc,
+            scope_depth: depth,
+            num_locals,
+            base_reg,
+            line,
+        });
+        Ok(())
+    }
+
+    fn compile_goto(&mut self, name: &str, line: u32) -> LuaResult<()> {
+        let depth = self.current().scope_depth;
+        let num_locals = self.current().locals.len();
+        let base_reg = self.current().locals.last().map_or(0, |l| l.reg + 1);
+
+        // Check if label is already visible (backward jump)
+        let existing = self
+            .current()
+            .labels
+            .iter()
+            .rev()
+            .find(|l| l.name == name && l.scope_depth <= depth)
+            .cloned();
+
+        if let Some(lbl) = existing {
+            if base_reg > lbl.base_reg {
+                self.current_mut().emit(
+                    Op::Close {
+                        from_reg: lbl.base_reg,
+                    },
+                    line,
+                );
+            }
+            self.current_mut().emit(
+                Op::Jump {
+                    target: lbl.pc as u32,
+                },
+                line,
+            );
+            return Ok(());
+        }
+
+        // Forward goto: reserve a no-op/close slot and a jump slot to be patched
+        let close_pc = self
+            .current_mut()
+            .emit(Op::Close { from_reg: u16::MAX }, line);
+        let jump_pc = self.current_mut().emit(Op::Jump { target: 0 }, line);
+        self.current_mut().pending_gotos.push(PendingGoto {
+            name: name.to_string(),
+            jump_pc,
+            close_pc: Some(close_pc),
+            scope_depth: depth,
+            num_locals,
+            base_reg,
+            line,
+        });
+        Ok(())
+    }
+
+    /// Evaluates an expression list into `dst .. dst + want`, expanding the last expression
+    /// if it is a multi-return call or vararg, and nil-padding any missing slots.
+    fn compile_expr_list_into(
+        &mut self,
+        exprs: &[Expr],
+        dst: u16,
+        want: usize,
+        line: u32,
+    ) -> LuaResult<()> {
+        if exprs.is_empty() {
+            if want > 0 {
+                self.current_mut().ensure_max_reg(dst + want as u16 - 1);
+                self.current_mut().emit(
+                    Op::LoadNil {
+                        dst,
+                        count: want as u16,
+                    },
+                    line,
+                );
+            }
+            return Ok(());
+        }
+        let nexprs = exprs.len();
+        for i in 0..nexprs {
+            let is_last = i + 1 == nexprs;
+            if is_last && i < want && is_multret_expr(&exprs[i]) {
+                let rem = (want - i) as u16;
+                let slot = dst + i as u16;
+                self.current_mut().free_reg = slot + rem;
+                self.current_mut().ensure_max_reg(slot + rem - 1);
+                self.compile_multret_fixed(&exprs[i], slot, rem)?;
+                return Ok(());
+            }
+            if i < want {
+                let slot = dst + i as u16;
+                self.current_mut().free_reg = slot + 1;
+                self.current_mut().ensure_max_reg(slot);
+                self.compile_expr_into(&exprs[i], slot)?;
+            } else {
+                // Extra RHS expressions still execute for side effects!
+                let tmp = self.current_mut().alloc_reg();
+                self.compile_expr_into(&exprs[i], tmp)?;
+                self.current_mut().free_reg = tmp;
+            }
+        }
+        if nexprs < want {
+            let nil_start = dst + nexprs as u16;
+            let nil_count = (want - nexprs) as u16;
+            self.current_mut().ensure_max_reg(nil_start + nil_count - 1);
+            self.current_mut().emit(
+                Op::LoadNil {
+                    dst: nil_start,
+                    count: nil_count,
+                },
+                line,
+            );
+        }
+        Ok(())
+    }
+
+    fn compile_expr_into(&mut self, expr: &Expr, dst: u16) -> LuaResult<()> {
+        let saved_free = self.current().free_reg;
+        if self.current().free_reg <= dst {
+            self.current_mut().free_reg = dst + 1;
+        }
+        self.current_mut().ensure_max_reg(dst);
+
+        match &expr.kind {
+            ExprKind::Nil => {
+                self.current_mut()
+                    .emit(Op::LoadNil { dst, count: 1 }, expr.line);
+            }
+            ExprKind::Bool(b) => {
+                self.current_mut()
+                    .emit(Op::LoadBool { dst, value: *b }, expr.line);
+            }
+            ExprKind::Int(v) => {
+                if *v >= (i32::MIN as i64) && *v <= (i32::MAX as i64) {
+                    self.current_mut().emit(
+                        Op::LoadInt {
+                            dst,
+                            value: *v as i32,
+                        },
+                        expr.line,
+                    );
+                } else {
+                    let idx = self.current_mut().add_const(ConstValue::Int(*v));
+                    self.current_mut()
+                        .emit(Op::LoadConst { dst, idx }, expr.line);
+                }
+            }
+            ExprKind::Float(v) => {
+                let idx = self.current_mut().add_const(ConstValue::Float(*v));
+                self.current_mut()
+                    .emit(Op::LoadConst { dst, idx }, expr.line);
+            }
+            ExprKind::Str(bytes) => {
+                let idx = self.current_mut().add_const(ConstValue::Str(bytes.clone()));
+                self.current_mut()
+                    .emit(Op::LoadConst { dst, idx }, expr.line);
+            }
+            ExprKind::Vararg => {
+                if !self.current().is_vararg {
+                    return Err(self.err(
+                        expr.line,
+                        "cannot use '...' outside a vararg function".to_string(),
+                    ));
+                }
+                self.current_mut()
+                    .emit(Op::Vararg { dst, nrets: 1 }, expr.line);
+            }
+            ExprKind::Paren(inner) => {
+                self.compile_expr_into(inner, dst)?;
+            }
+            ExprKind::Var(name) => match self.resolve_var(name) {
+                ResolvedVar::Local { reg, .. } => {
+                    if reg != dst {
+                        self.current_mut()
+                            .emit(Op::Move { dst, src: reg }, expr.line);
+                    }
+                }
+                ResolvedVar::Upval { idx, .. } => {
+                    self.current_mut()
+                        .emit(Op::GetUpval { dst, idx }, expr.line);
+                }
+                ResolvedVar::Global { env_upval, name } => {
+                    let k = self.current_mut().add_str_const(&name);
+                    self.current_mut().emit(
+                        Op::GetTabUp {
+                            dst,
+                            upval: env_upval,
+                            key_const: k,
+                        },
+                        expr.line,
+                    );
+                }
+                ResolvedVar::EnvLocal { env_reg, name } => {
+                    let k = self.current_mut().add_str_const(&name);
+                    self.current_mut().emit(
+                        Op::GetField {
+                            dst,
+                            table: env_reg,
+                            key_const: k,
+                        },
+                        expr.line,
+                    );
+                }
+            },
+            ExprKind::Field { table, name } => {
+                let tbl_reg = self.compile_expr_reg(table)?;
+                let k = self.current_mut().add_str_const(name);
+                self.current_mut().emit(
+                    Op::GetField {
+                        dst,
+                        table: tbl_reg,
+                        key_const: k,
+                    },
+                    expr.line,
+                );
+            }
+            ExprKind::Index { table, key } => {
+                let tbl_reg = if is_pure_expr(key) {
+                    self.compile_expr_reg(table)?
+                } else {
+                    let r = self.current_mut().alloc_reg();
+                    self.compile_expr_into(table, r)?;
+                    r
+                };
+                let key_reg = self.compile_expr_reg(key)?;
+                self.current_mut().emit(
+                    Op::GetTable {
+                        dst,
+                        table: tbl_reg,
+                        key: key_reg,
+                    },
+                    expr.line,
+                );
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let src = self.compile_expr_reg(inner)?;
+                let instr = match op {
+                    UnOp::Neg => Op::Neg { dst, src },
+                    UnOp::Not => Op::Not { dst, src },
+                    UnOp::Len => Op::Len { dst, src },
+                    UnOp::BitNot => Op::BitNot { dst, src },
+                };
+                self.current_mut().emit(instr, expr.line);
+            }
+            ExprKind::Binary { op, left, right } => {
+                self.compile_binary(*op, left, right, dst, expr.line)?;
+            }
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
+                self.compile_call_expr(expr, dst, 1)?;
+            }
+            ExprKind::Table(fields) => {
+                self.compile_table_ctor(fields, dst, expr.line)?;
+            }
+            ExprKind::Func(body) => {
+                self.compile_func_expr(body, format!("line {}", expr.line), dst)?;
+            }
+        }
+
+        self.current_mut().free_reg = saved_free;
+        Ok(())
+    }
+
+    fn compile_binary(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        dst: u16,
+        line: u32,
+    ) -> LuaResult<()> {
+        if op == BinOp::And {
+            self.compile_expr_into(left, dst)?;
+            let skip = self.current_mut().emit(
+                Op::JumpIfFalse {
+                    reg: dst,
+                    target: 0,
+                },
+                line,
+            );
+            self.compile_expr_into(right, dst)?;
+            let end_pc = self.current().code.len() as u32;
+            self.current_mut().code[skip] = Op::JumpIfFalse {
+                reg: dst,
+                target: end_pc,
+            };
+            return Ok(());
+        }
+        if op == BinOp::Or {
+            self.compile_expr_into(left, dst)?;
+            let skip = self.current_mut().emit(
+                Op::JumpIfTrue {
+                    reg: dst,
+                    target: 0,
+                },
+                line,
+            );
+            self.compile_expr_into(right, dst)?;
+            let end_pc = self.current().code.len() as u32;
+            self.current_mut().code[skip] = Op::JumpIfTrue {
+                reg: dst,
+                target: end_pc,
+            };
+            return Ok(());
+        }
+
+        // Compile-time constant folding for pure integer binary expressions
+        if let (ExprKind::Int(a), ExprKind::Int(b)) = (&left.kind, &right.kind) {
+            let folded = match op {
+                BinOp::Add => Some(a.wrapping_add(*b)),
+                BinOp::Sub => Some(a.wrapping_sub(*b)),
+                BinOp::Mul => Some(a.wrapping_mul(*b)),
+                BinOp::BitAnd => Some(*a & *b),
+                BinOp::BitOr => Some(*a | *b),
+                BinOp::BitXor => Some(*a ^ *b),
+                _ => None,
+            };
+            if let Some(val) = folded {
+                if val >= (i32::MIN as i64) && val <= (i32::MAX as i64) {
+                    self.current_mut().emit(
+                        Op::LoadInt {
+                            dst,
+                            value: val as i32,
+                        },
+                        line,
+                    );
+                } else {
+                    let idx = self.current_mut().add_const(ConstValue::Int(val));
+                    self.current_mut().emit(Op::LoadConst { dst, idx }, line);
+                }
+                return Ok(());
+            }
+        }
+
+        // Immediate integer fast paths (`x + imm`, `x - imm`, `x * imm`)
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+            if let ExprKind::Int(imm) = right.kind {
+                if imm >= (i32::MIN as i64) && imm <= (i32::MAX as i64) {
+                    let lhs = self.compile_expr_reg(left)?;
+                    let instr = match op {
+                        BinOp::Add => Op::AddImm {
+                            dst,
+                            lhs,
+                            imm: imm as i32,
+                        },
+                        BinOp::Sub => Op::SubImm {
+                            dst,
+                            lhs,
+                            imm: imm as i32,
+                        },
+                        BinOp::Mul => Op::MulImm {
+                            dst,
+                            lhs,
+                            imm: imm as i32,
+                        },
+                        _ => unreachable!(),
+                    };
+                    self.current_mut().emit(instr, line);
+                    return Ok(());
+                }
+            }
+        }
+
+        let lhs = if is_pure_expr(right) {
+            self.compile_expr_reg(left)?
+        } else {
+            let r = self.current_mut().alloc_reg();
+            self.compile_expr_into(left, r)?;
+            r
+        };
+        let rhs = self.compile_expr_reg(right)?;
+
+        let instr = match op {
+            BinOp::Add => Op::Add { dst, lhs, rhs },
+            BinOp::Sub => Op::Sub { dst, lhs, rhs },
+            BinOp::Mul => Op::Mul { dst, lhs, rhs },
+            BinOp::Div => Op::Div { dst, lhs, rhs },
+            BinOp::IDiv => Op::IDiv { dst, lhs, rhs },
+            BinOp::Mod => Op::Mod { dst, lhs, rhs },
+            BinOp::Pow => Op::Pow { dst, lhs, rhs },
+            BinOp::Concat => Op::Concat { dst, lhs, rhs },
+            BinOp::BitAnd => Op::BitAnd { dst, lhs, rhs },
+            BinOp::BitOr => Op::BitOr { dst, lhs, rhs },
+            BinOp::BitXor => Op::BitXor { dst, lhs, rhs },
+            BinOp::Shl => Op::Shl { dst, lhs, rhs },
+            BinOp::Shr => Op::Shr { dst, lhs, rhs },
+            BinOp::Eq => Op::Eq { dst, lhs, rhs },
+            BinOp::Ne => Op::Ne { dst, lhs, rhs },
+            BinOp::Lt => Op::Lt { dst, lhs, rhs },
+            BinOp::Le => Op::Le { dst, lhs, rhs },
+            // `a > b` is `b < a`; `a >= b` is `b <= a`
+            BinOp::Gt => Op::Lt {
+                dst,
+                lhs: rhs,
+                rhs: lhs,
+            },
+            BinOp::Ge => Op::Le {
+                dst,
+                lhs: rhs,
+                rhs: lhs,
+            },
+            BinOp::And | BinOp::Or => unreachable!(),
+        };
+        self.current_mut().emit(instr, line);
+        Ok(())
+    }
+
+    fn compile_table_ctor(&mut self, fields: &[TableField], dst: u16, line: u32) -> LuaResult<()> {
+        let mut array_hint = 0u16;
+        let mut hash_hint = 0u16;
+        for f in fields {
+            match f {
+                TableField::Array(_) => array_hint = array_hint.saturating_add(1),
+                TableField::Named { .. } | TableField::Indexed { .. } => {
+                    hash_hint = hash_hint.saturating_add(1);
+                }
+            }
+        }
+        self.current_mut().emit(
+            Op::NewTable {
+                dst,
+                array_hint,
+                hash_hint,
+            },
+            line,
+        );
+
+        let mut array_offset: u32 = 0;
+        let mut pending_array: Vec<&Expr> = Vec::new();
+        let flush_batch =
+            |comp: &mut Compiler, batch: &mut Vec<&Expr>, offset: &mut u32| -> LuaResult<()> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let saved = comp.current().free_reg;
+                let start = comp.current().free_reg;
+                let n = batch.len();
+                for (i, expr) in batch.iter().enumerate() {
+                    let slot = start + i as u16;
+                    comp.current_mut().free_reg = slot + 1;
+                    comp.current_mut().ensure_max_reg(slot);
+                    comp.compile_expr_into(expr, slot)?;
+                }
+                comp.current_mut().emit(
+                    Op::SetList {
+                        table: dst,
+                        start,
+                        count: n as u16,
+                        offset: *offset,
+                    },
+                    line,
+                );
+                *offset += n as u32;
+                comp.current_mut().free_reg = saved;
+                batch.clear();
+                Ok(())
+            };
+
+        for (i, f) in fields.iter().enumerate() {
+            let is_last = i + 1 == fields.len();
+            match f {
+                TableField::Array(expr) => {
+                    if is_last && is_multret_expr(expr) {
+                        flush_batch(&mut *self, &mut pending_array, &mut array_offset)?;
+                        let saved = self.current().free_reg;
+                        let start = self.current_mut().alloc_reg();
+                        self.compile_multret_expr(expr, start)?;
+                        self.current_mut().emit(
+                            Op::SetList {
+                                table: dst,
+                                start,
+                                count: MULTRET,
+                                offset: array_offset,
+                            },
+                            expr.line,
+                        );
+                        self.current_mut().free_reg = saved;
+                    } else {
+                        pending_array.push(expr);
+                        if pending_array.len() >= 32 {
+                            flush_batch(&mut *self, &mut pending_array, &mut array_offset)?;
+                        }
+                    }
+                }
+                TableField::Named { name, value } => {
+                    let saved = self.current().free_reg;
+                    let vreg = self.current_mut().alloc_reg();
+                    self.compile_expr_into(value, vreg)?;
+                    let k = self.current_mut().add_str_const(name);
+                    self.current_mut().emit(
+                        Op::SetField {
+                            table: dst,
+                            key_const: k,
+                            val: vreg,
+                        },
+                        value.line,
+                    );
+                    self.current_mut().free_reg = saved;
+                }
+                TableField::Indexed { key, value } => {
+                    let saved = self.current().free_reg;
+                    let kreg = self.current_mut().alloc_reg();
+                    self.compile_expr_into(key, kreg)?;
+                    let vreg = self.current_mut().alloc_reg();
+                    self.compile_expr_into(value, vreg)?;
+                    self.current_mut().emit(
+                        Op::SetTable {
+                            table: dst,
+                            key: kreg,
+                            val: vreg,
+                        },
+                        value.line,
+                    );
+                    self.current_mut().free_reg = saved;
+                }
+            }
+        }
+        flush_batch(&mut *self, &mut pending_array, &mut array_offset)?;
+        Ok(())
+    }
+
+    fn compile_func_expr(&mut self, body: &FuncBody, name: String, dst: u16) -> LuaResult<()> {
+        self.push_func(name, body.line, body.is_vararg);
+        self.current_mut().num_params = body.params.len() as u16;
+        for p in body.params.iter() {
+            let reg = self.current_mut().alloc_reg();
+            self.declare_local(p.clone(), reg, LocalAttr::None);
+        }
+        self.compile_block(&body.body, false)?;
+        let proto = self.finish_func(body.line)?;
+        let proto_idx = self.current().protos.len() as u32;
+        self.current_mut().protos.push(proto);
+        self.current_mut()
+            .emit(Op::Closure { dst, proto_idx }, body.line);
+        Ok(())
+    }
+
+    fn compile_multret_expr(&mut self, expr: &Expr, dst: u16) -> LuaResult<()> {
+        self.compile_multret_fixed(expr, dst, MULTRET)
+    }
+
+    fn compile_multret_fixed(&mut self, expr: &Expr, dst: u16, nrets: u16) -> LuaResult<()> {
+        match &expr.kind {
+            ExprKind::Vararg => {
+                if !self.current().is_vararg {
+                    return Err(self.err(
+                        expr.line,
+                        "cannot use '...' outside a vararg function".to_string(),
+                    ));
+                }
+                self.current_mut()
+                    .emit(Op::Vararg { dst, nrets }, expr.line);
+                Ok(())
+            }
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
+                self.compile_call_expr(expr, dst, nrets)
+            }
+            _ => self.compile_expr_into(expr, dst),
+        }
+    }
+
+    fn compile_call_expr(&mut self, expr: &Expr, dst: u16, nrets: u16) -> LuaResult<()> {
+        let saved = self.current().free_reg;
+        let use_tmp = nrets <= 1 && dst + 1 < saved;
+        let func_reg = if use_tmp { saved } else { dst };
+        self.current_mut().free_reg = func_reg + 1;
+        self.current_mut().ensure_max_reg(func_reg);
+
+        let (args, extra_self) = match &expr.kind {
+            ExprKind::Call { func, args } => {
+                self.compile_expr_into(func, func_reg)?;
+                (args.as_slice(), 0u16)
+            }
+            ExprKind::MethodCall { obj, method, args } => {
+                let obj_tmp = self.current_mut().alloc_reg();
+                self.compile_expr_into(obj, obj_tmp)?;
+                let mconst = self.current_mut().add_str_const(method);
+                self.current_mut().ensure_max_reg(func_reg + 1);
+                self.current_mut().emit(
+                    Op::SelfOp {
+                        dst: func_reg,
+                        obj: obj_tmp,
+                        method_const: mconst,
+                    },
+                    expr.line,
+                );
+                (args.as_slice(), 1u16)
+            }
+            _ => unreachable!(),
+        };
+
+        let nargs = self.compile_call_args(func_reg, extra_self, args)?;
+        self.current_mut().emit(
+            Op::Call {
+                func: func_reg,
+                nargs,
+                nrets,
+            },
+            expr.line,
+        );
+        if use_tmp && nrets == 1 {
+            self.current_mut()
+                .emit(Op::Move { dst, src: func_reg }, expr.line);
+        }
+        self.current_mut().free_reg = saved;
+        Ok(())
+    }
+
+    fn compile_tail_call(&mut self, expr: &Expr, func_reg: u16) -> LuaResult<()> {
+        self.current_mut().free_reg = func_reg + 1;
+        self.current_mut().ensure_max_reg(func_reg);
+        let (args, extra_self) = match &expr.kind {
+            ExprKind::Call { func, args } => {
+                self.compile_expr_into(func, func_reg)?;
+                (args.as_slice(), 0u16)
+            }
+            ExprKind::MethodCall { obj, method, args } => {
+                let obj_tmp = self.current_mut().alloc_reg();
+                self.compile_expr_into(obj, obj_tmp)?;
+                let mconst = self.current_mut().add_str_const(method);
+                self.current_mut().ensure_max_reg(func_reg + 1);
+                self.current_mut().emit(
+                    Op::SelfOp {
+                        dst: func_reg,
+                        obj: obj_tmp,
+                        method_const: mconst,
+                    },
+                    expr.line,
+                );
+                (args.as_slice(), 1u16)
+            }
+            _ => unreachable!(),
+        };
+        let nargs = self.compile_call_args(func_reg, extra_self, args)?;
+        if self.current().scope_needs_close(0) {
+            self.current_mut()
+                .emit(Op::Close { from_reg: 0 }, expr.line);
+        }
+        self.current_mut().emit(
+            Op::TailCall {
+                func: func_reg,
+                nargs,
+            },
+            expr.line,
+        );
+        Ok(())
+    }
+
+    fn compile_call_args(
+        &mut self,
+        func_reg: u16,
+        extra_self: u16,
+        args: &[Expr],
+    ) -> LuaResult<u16> {
+        let arg_base = func_reg + 1 + extra_self;
+        if args.is_empty() {
+            return Ok(extra_self);
+        }
+        let last_idx = args.len() - 1;
+        let last_multi = is_multret_expr(&args[last_idx]);
+        for (i, arg) in args.iter().enumerate() {
+            let slot = arg_base + i as u16;
+            self.current_mut().free_reg = slot + 1;
+            self.current_mut().ensure_max_reg(slot);
+            if i == last_idx && last_multi {
+                self.compile_multret_expr(arg, slot)?;
+                return Ok(MULTRET);
+            } else {
+                self.compile_expr_into(arg, slot)?;
+            }
+        }
+        Ok(extra_self + args.len() as u16)
+    }
+}
+
+fn is_direct_dst_safe(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Nil
+        | ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Var(_)
+        | ExprKind::Unary { .. }
+        | ExprKind::Field { .. }
+        | ExprKind::Index { .. } => true,
+        ExprKind::Binary { op, .. } => !matches!(op, BinOp::And | BinOp::Or),
+        _ => false,
+    }
+}
+
+fn is_pure_local_or_lit(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Nil
+            | ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_)
+    )
+}
+
+fn is_pure_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Nil
+        | ExprKind::Bool(_)
+        | ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Var(_) => true,
+        ExprKind::Paren(inner) | ExprKind::Unary { expr: inner, .. } => is_pure_expr(inner),
+        ExprKind::Binary { left, right, .. } => is_pure_expr(left) && is_pure_expr(right),
+        _ => false,
+    }
+}
+
+fn is_multret_expr(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Vararg
+    )
+}
+
+fn expr_func_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Var(n) => n.clone(),
+        ExprKind::Field { table, name } => format!("{}.{}", expr_func_name(table), name),
+        _ => "?".to_string(),
+    }
+}
+
+fn expr_has_closure(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Func(_) => true,
+        ExprKind::Index { table, key } => expr_has_closure(table) || expr_has_closure(key),
+        ExprKind::Field { table, .. } => expr_has_closure(table),
+        ExprKind::Call { func, args } => {
+            expr_has_closure(func) || args.iter().any(expr_has_closure)
+        }
+        ExprKind::MethodCall { obj, args, .. } => {
+            expr_has_closure(obj) || args.iter().any(expr_has_closure)
+        }
+        ExprKind::Paren(inner) | ExprKind::Unary { expr: inner, .. } => expr_has_closure(inner),
+        ExprKind::Binary { left, right, .. } => expr_has_closure(left) || expr_has_closure(right),
+        ExprKind::Table(fields) => fields.iter().any(|f| match f {
+            TableField::Indexed { key, value } => expr_has_closure(key) || expr_has_closure(value),
+            TableField::Named { value, .. } | TableField::Array(value) => expr_has_closure(value),
+        }),
+        _ => false,
+    }
+}
+
+fn body_mutates_or_captures_var(stmts: &[Stmt], var: &str) -> bool {
+    for st in stmts {
+        match &st.kind {
+            StmtKind::Assign { targets, values } => {
+                for t in targets {
+                    if let ExprKind::Var(n) = &t.kind {
+                        if n == var {
+                            return true;
+                        }
+                    }
+                    if expr_has_closure(t) {
+                        return true;
+                    }
+                }
+                if values.iter().any(expr_has_closure) {
+                    return true;
+                }
+            }
+            StmtKind::Local { values, .. } | StmtKind::Return(values) => {
+                if values.iter().any(expr_has_closure) {
+                    return true;
+                }
+            }
+            StmtKind::Call(e) => {
+                if expr_has_closure(e) {
+                    return true;
+                }
+            }
+            StmtKind::Block(inner) => {
+                if body_mutates_or_captures_var(inner, var) {
+                    return true;
+                }
+            }
+            StmtKind::While { cond, body } | StmtKind::Repeat { body, cond } => {
+                if expr_has_closure(cond) || body_mutates_or_captures_var(body, var) {
+                    return true;
+                }
+            }
+            StmtKind::If {
+                branches,
+                else_body,
+            } => {
+                for (c, b) in branches {
+                    if expr_has_closure(c) || body_mutates_or_captures_var(b, var) {
+                        return true;
+                    }
+                }
+                if let Some(eb) = else_body {
+                    if body_mutates_or_captures_var(eb, var) {
+                        return true;
+                    }
+                }
+            }
+            StmtKind::ForNum {
+                start,
+                limit,
+                step,
+                body,
+                ..
+            } => {
+                if expr_has_closure(start)
+                    || expr_has_closure(limit)
+                    || step.as_ref().is_some_and(expr_has_closure)
+                    || body_mutates_or_captures_var(body, var)
+                {
+                    return true;
+                }
+            }
+            StmtKind::ForIn { iters, body, .. } => {
+                if iters.iter().any(expr_has_closure) || body_mutates_or_captures_var(body, var) {
+                    return true;
+                }
+            }
+            StmtKind::FuncDecl { .. } | StmtKind::LocalFunc { .. } => return true,
+            StmtKind::Break | StmtKind::Label(_) | StmtKind::Goto(_) => {}
+        }
+    }
+    false
+}

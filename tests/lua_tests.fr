@@ -1,0 +1,275 @@
+//! Comprehensive host API, sandbox, UserData, GC, coroutine, and hot-reload integration tests.
+
+use std::{cell::RefCell, rc::Rc};
+
+use lua::prelude::*;
+
+#[test]
+fn test_basic_eval_and_types() {
+    let mut vm = Lua::new().unwrap();
+    assert_eq!(vm.eval("nil").unwrap(), Value::Nil);
+    assert_eq!(vm.eval("true").unwrap(), Value::Bool(true));
+    assert_eq!(vm.eval("false").unwrap(), Value::Bool(false));
+    assert_eq!(vm.eval("1 + 2 * 3").unwrap(), Value::Int(7));
+    assert_eq!(vm.eval("10 / 4").unwrap(), Value::Float(2.5));
+    assert_eq!(vm.eval("'hello' .. ' ' .. 'lua'").unwrap().as_str(), Some("hello lua"));
+    assert_eq!(vm.eval("('hello'):upper()").unwrap().as_str(), Some("HELLO"));
+    assert_eq!(vm.eval("_VERSION").unwrap().as_str(), Some("Lua 5.4"));
+}
+
+#[test]
+fn test_host_functions_and_reentrant_calls() {
+    let mut vm = Lua::new().unwrap();
+    vm.set_function("add_mul", |ctx| {
+        let a = ctx.arg_int(0)?;
+        let b = ctx.arg_int(1)?;
+        let m = ctx.arg_int(2)?;
+        Ok(vec![Value::from((a + b) * m), Value::from(a - b)])
+    })
+    .unwrap();
+
+    let vals = vm.eval_multi("return add_mul(3, 5, 10)").unwrap();
+    assert_eq!(vals, vec![Value::Int(80), Value::Int(-2)]);
+
+    // Host function calling back into a Lua closure
+    vm.set_function("apply_twice", |ctx| {
+        let f = ctx.arg_function(0)?;
+        let x = ctx.arg(1);
+        let r1 = ctx.call(&f, &[x])?;
+        let r2 = ctx.call(&f, &[r1[0].clone()])?;
+        Ok(r2)
+    })
+    .unwrap();
+
+    let res = vm
+        .eval("apply_twice(function(x) return x * 3 + 1 end, 2)")
+        .unwrap();
+    assert_eq!(res, Value::Int(22));
+}
+
+#[test]
+fn test_userdata_and_metamethods() {
+    struct Vec2 {
+        x: f64,
+        y: f64,
+    }
+
+    let mut vm = Lua::new().unwrap();
+    let mt = vm.create_table().unwrap();
+
+    let add_fn = vm
+        .create_function(|ctx| {
+            let a = ctx.arg_userdata(0)?;
+            let b = ctx.arg_userdata(1)?;
+            let (ax, ay) = ctx.with_userdata::<Vec2, _>(&a, |v| (v.x, v.y))?;
+            let (bx, by) = ctx.with_userdata::<Vec2, _>(&b, |v| (v.x, v.y))?;
+            let mt_val = ctx.get_global("_VEC2_MT")?;
+            let mt_ref = mt_val.as_table().unwrap().clone();
+            let out = ctx.create_userdata(
+                "Vec2",
+                Vec2 {
+                    x: ax + bx,
+                    y: ay + by,
+                },
+                Some(&mt_ref),
+            )?;
+            Ok(vec![Value::from(out)])
+        })
+        .unwrap();
+
+    let len_fn = vm
+        .create_function(|ctx| {
+            let a = ctx.arg_userdata(0)?;
+            let mag = ctx.with_userdata::<Vec2, _>(&a, |v| (v.x * v.x + v.y * v.y).sqrt())?;
+            Ok(vec![Value::from(mag)])
+        })
+        .unwrap();
+
+    let ts_fn = vm
+        .create_function(|ctx| {
+            let a = ctx.arg_userdata(0)?;
+            let s = ctx.with_userdata::<Vec2, _>(&a, |v| format!("Vec2({},{})", v.x, v.y))?;
+            Ok(vec![Value::from(s)])
+        })
+        .unwrap();
+
+    vm.table_set(&mt, "__add", add_fn).unwrap();
+    vm.table_set(&mt, "__len", len_fn).unwrap();
+    vm.table_set(&mt, "__tostring", ts_fn).unwrap();
+    vm.set_global("_VEC2_MT", mt.clone()).unwrap();
+
+    let v1 = vm
+        .create_userdata("Vec2", Vec2 { x: 3.0, y: 0.0 }, Some(&mt))
+        .unwrap();
+    let v2 = vm
+        .create_userdata("Vec2", Vec2 { x: 0.0, y: 4.0 }, Some(&mt))
+        .unwrap();
+    assert_eq!(vm.userdata_type_name(&v1), "Vec2");
+    vm.set_global("v1", v1).unwrap();
+    vm.set_global("v2", v2).unwrap();
+
+    let res = vm
+        .eval_multi("local v3 = v1 + v2; return tostring(v3), #v3")
+        .unwrap();
+    assert_eq!(res[0].as_str(), Some("Vec2(3,4)"));
+    assert_eq!(res[1].as_float(), Some(5.0));
+}
+
+#[test]
+fn test_sandbox_instruction_and_memory_limits() {
+    let mut vm = Lua::new().unwrap();
+    vm.set_instruction_limit(Some(5_000));
+
+    // Infinite loop must fail with InstructionLimit and CANNOT be caught by pcall!
+    let err = vm
+        .exec("local ok, e = pcall(function() while true do end end)")
+        .unwrap_err();
+    assert!(matches!(err, LuaError::InstructionLimit { limit: 5_000 }));
+
+    // Memory limit cannot be caught by pcall either
+    let mut vm2 = Lua::new().unwrap();
+    vm2.set_memory_limit(Some(256 * 1024));
+    let err2 = vm2
+        .exec("pcall(function() local s = 'abcdef' for i = 1, 30 do s = s .. s end end)")
+        .unwrap_err();
+    assert!(matches!(err2, LuaError::MemoryLimit { .. }));
+}
+
+#[test]
+fn test_sandbox_safe_default_hides_io_and_os() {
+    let mut vm = Lua::new().unwrap();
+    assert_eq!(vm.eval("io == nil and os == nil and debug == nil").unwrap(), Value::Bool(true));
+    assert_eq!(vm.eval("dofile == nil and loadfile == nil").unwrap(), Value::Bool(true));
+    assert_eq!(vm.eval("math ~= nil and table ~= nil and string ~= nil and utf8 ~= nil and coroutine ~= nil").unwrap(), Value::Bool(true));
+
+    // Opt-in OS_TIME exposes only safe time functions
+    let mut vm_time = Lua::with_libs(StdLib::SAFE | StdLib::OS_TIME).unwrap();
+    assert_eq!(
+        vm_time
+            .eval("type(os.clock) == 'function' and type(os.time) == 'function' and os.execute == nil and os.remove == nil")
+            .unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn test_custom_print_and_virtual_require() {
+    let mut vm = Lua::new().unwrap();
+    let logs = Rc::new(RefCell::new(Vec::new()));
+    let logs_clone = Rc::clone(&logs);
+    vm.set_print_handler(move |s| {
+        logs_clone.borrow_mut().push(s.to_string());
+    });
+
+    vm.register_module("mod.mathx", "return { sq = function(x) return x * x end }");
+    vm.set_module_loader(|name| {
+        if name == "dynamic.greeter" {
+            Some("return { hi = function(n) return 'hi ' .. n end }".to_string())
+        } else {
+            None
+        }
+    });
+
+    vm.exec(
+        r#"
+        local mx = require("mod.mathx")
+        local g = require("dynamic.greeter")
+        print(mx.sq(9), g.hi("fero"))
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(logs.borrow().as_slice(), &["81\thi fero".to_string()]);
+}
+
+#[test]
+fn test_host_triggered_coroutine_yield_and_resume() {
+    let mut vm = Lua::new().unwrap();
+    vm.set_function("yield_step", |ctx| {
+        let label = ctx.arg_str(0)?;
+        ctx.yield_values(vec![Value::from(label)])
+    })
+    .unwrap();
+
+    let func = vm
+        .load(
+            r#"
+            local a = yield_step("step1")
+            local b = yield_step("step2:" .. a)
+            return a .. "+" .. b
+            "#,
+            "coro.lua",
+        )
+        .unwrap();
+    let co = vm.create_thread(&func).unwrap();
+    assert_eq!(vm.thread_status(&co), "suspended");
+
+    let (ok1, v1) = vm.resume_thread(&co, &[]).unwrap();
+    assert!(ok1 && v1[0].as_str() == Some("step1"));
+    assert_eq!(vm.thread_status(&co), "suspended");
+
+    let (ok2, v2) = vm.resume_thread(&co, &[Value::from("X")]).unwrap();
+    assert!(ok2 && v2[0].as_str() == Some("step2:X"));
+
+    let (ok3, v3) = vm.resume_thread(&co, &[Value::from("Y")]).unwrap();
+    assert!(ok3 && v3[0].as_str() == Some("X+Y"));
+    assert_eq!(vm.thread_status(&co), "dead");
+}
+
+#[test]
+fn test_per_mod_env_isolation_and_hot_reload() {
+    let mut vm = Lua::new().unwrap();
+    let env_a = vm.create_table().unwrap();
+    let env_b = vm.create_table().unwrap();
+
+    // Give each mod its own isolated table without polluting `_G`
+    let f_a = vm
+        .load_with_env("score = 100; return score", "mod_a.lua", &env_a)
+        .unwrap();
+    let f_b = vm
+        .load_with_env("score = 250; return score", "mod_b.lua", &env_b)
+        .unwrap();
+    assert_eq!(vm.call(&f_a, &[]).unwrap()[0], Value::Int(100));
+    assert_eq!(vm.call(&f_b, &[]).unwrap()[0], Value::Int(250));
+    assert_eq!(vm.get_global("score").unwrap(), Value::Nil);
+    assert_eq!(vm.table_get(&env_a, "score").unwrap(), Value::Int(100));
+    assert_eq!(vm.table_get(&env_b, "score").unwrap(), Value::Int(250));
+
+    // Hot-reload mod logic while preserving state in `env_a`
+    let f_a_v2 = vm
+        .load_with_env("score = score + 50; return score", "mod_a_v2.lua", &env_a)
+        .unwrap();
+    assert_eq!(vm.call(&f_a_v2, &[]).unwrap()[0], Value::Int(150));
+}
+
+#[test]
+fn test_gc_collects_cyclic_tables() {
+    let mut vm = Lua::new().unwrap();
+    vm.collect_garbage();
+    let baseline = vm.memory_usage();
+
+    vm.exec(
+        r#"
+        for i = 1, 2000 do
+            local a = { payload = string.rep("x", 64) }
+            local b = { ref = a }
+            a.ref = b
+        end
+        "#,
+    )
+    .unwrap();
+    let peak = vm.memory_usage();
+    vm.collect_garbage();
+    let after = vm.memory_usage();
+    assert!(after < peak || after <= baseline + 8192);
+}
+
+#[test]
+fn test_host_table_handle_survives_gc() {
+    let mut vm = Lua::new().unwrap();
+    let tbl = vm.create_table().unwrap();
+    vm.table_set(&tbl, "key", "pinned").unwrap();
+    // Not stored in any Lua global — only held by host `TableRef`!
+    vm.collect_garbage();
+    assert_eq!(vm.table_get(&tbl, "key").unwrap().as_str(), Some("pinned"));
+}

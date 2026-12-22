@@ -1,0 +1,1826 @@
+//! Arena-based Mark-Sweep GC heap, Lua 5.4 runtime values, tables, upvalues,
+//! coroutines (threads), and host UserData storage.
+
+use std::{any::Any, cell::RefCell, collections::HashMap, rc::Rc};
+
+use crate::{
+    bytecode::Proto,
+    error::{LuaError, LuaResult},
+};
+
+/// Internal GC-managed Lua value (small `Copy` handle backed by [`GcHeap`]).
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum GcValue {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(usize),
+    Table(usize),
+    Func(usize),
+    Thread(usize),
+    UserData(usize),
+}
+
+impl GcValue {
+    #[inline]
+    pub(crate) fn is_truthy(self) -> bool {
+        !matches!(self, GcValue::Nil | GcValue::Bool(false))
+    }
+
+    #[inline]
+    pub(crate) fn is_nil(self) -> bool {
+        matches!(self, GcValue::Nil)
+    }
+
+    pub(crate) fn type_name(self) -> &'static str {
+        match self {
+            GcValue::Nil => "nil",
+            GcValue::Bool(_) => "boolean",
+            GcValue::Int(_) | GcValue::Float(_) => "number",
+            GcValue::Str(_) => "string",
+            GcValue::Table(_) => "table",
+            GcValue::Func(_) => "function",
+            GcValue::Thread(_) => "thread",
+            GcValue::UserData(_) => "userdata",
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_int_exact(self) -> Option<i64> {
+        match self {
+            GcValue::Int(i) => Some(i),
+            GcValue::Float(f) => float_to_int_exact(f),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_float(self) -> Option<f64> {
+        match self {
+            GcValue::Int(i) => Some(i as f64),
+            GcValue::Float(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Lua 5.4 primitive raw equality (`rawequal`).
+    pub(crate) fn raw_eq(self, other: GcValue) -> bool {
+        match (self, other) {
+            (GcValue::Nil, GcValue::Nil) => true,
+            (GcValue::Bool(a), GcValue::Bool(b)) => a == b,
+            (GcValue::Int(a), GcValue::Int(b)) => a == b,
+            (GcValue::Float(a), GcValue::Float(b)) => a == b,
+            (GcValue::Int(i), GcValue::Float(f)) => int_eq_float(i, f),
+            (GcValue::Float(f), GcValue::Int(i)) => int_eq_float(i, f),
+            (GcValue::Str(a), GcValue::Str(b)) => a == b,
+            (GcValue::Table(a), GcValue::Table(b)) => a == b,
+            (GcValue::Func(a), GcValue::Func(b)) => a == b,
+            (GcValue::Thread(a), GcValue::Thread(b)) => a == b,
+            (GcValue::UserData(a), GcValue::UserData(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Converts an `f64` to an exact `i64` if and only if it is finite, integral, and within `i64`
+/// range.
+#[inline]
+pub(crate) fn float_to_int_exact(f: f64) -> Option<i64> {
+    if f.is_nan() || f.is_infinite() || f.fract() != 0.0 {
+        return None;
+    }
+    if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn int_eq_float(i: i64, f: f64) -> bool {
+    float_to_int_exact(f).is_some_and(|fi| fi == i)
+}
+
+#[inline]
+pub(crate) fn int_lt_float(i: i64, f: f64) -> bool {
+    if f.is_nan() {
+        return false;
+    }
+    if f >= 9223372036854775808.0 {
+        return true;
+    }
+    if f < -9223372036854775808.0 {
+        return false;
+    }
+    let fl = f.floor() as i64;
+    if f == (fl as f64) { i < fl } else { i <= fl }
+}
+
+#[inline]
+pub(crate) fn float_lt_int(f: f64, i: i64) -> bool {
+    if f.is_nan() {
+        return false;
+    }
+    if f >= 9223372036854775808.0 {
+        return false;
+    }
+    if f < -9223372036854775808.0 {
+        return true;
+    }
+    let fl = f.floor() as i64;
+    fl < i
+}
+
+#[inline]
+pub(crate) fn int_le_float(i: i64, f: f64) -> bool {
+    if f.is_nan() {
+        return false;
+    }
+    if f >= 9223372036854775808.0 {
+        return true;
+    }
+    if f < -9223372036854775808.0 {
+        return false;
+    }
+    let fl = f.floor() as i64;
+    i <= fl
+}
+
+#[inline]
+pub(crate) fn float_le_int(f: f64, i: i64) -> bool {
+    if f.is_nan() {
+        return false;
+    }
+    if f >= 9223372036854775808.0 {
+        return false;
+    }
+    if f < -9223372036854775808.0 {
+        return true;
+    }
+    let fl = f.floor() as i64;
+    if f == (fl as f64) { fl <= i } else { fl < i }
+}
+
+/// Canonicalized key for [`LuaTable`] hash part.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TableKey {
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Str(usize),
+    Table(usize),
+    Func(usize),
+    Thread(usize),
+    UserData(usize),
+}
+
+impl TableKey {
+    pub(crate) fn from_gc(val: GcValue) -> Result<TableKey, &'static str> {
+        match val {
+            GcValue::Nil => Err("table index is nil"),
+            GcValue::Bool(b) => Ok(TableKey::Bool(b)),
+            GcValue::Int(i) => Ok(TableKey::Int(i)),
+            GcValue::Float(f) => {
+                if f.is_nan() {
+                    return Err("table index is NaN");
+                }
+                if let Some(i) = float_to_int_exact(f) {
+                    Ok(TableKey::Int(i))
+                } else {
+                    Ok(TableKey::Float(f.to_bits()))
+                }
+            }
+            GcValue::Str(id) => Ok(TableKey::Str(id)),
+            GcValue::Table(id) => Ok(TableKey::Table(id)),
+            GcValue::Func(id) => Ok(TableKey::Func(id)),
+            GcValue::Thread(id) => Ok(TableKey::Thread(id)),
+            GcValue::UserData(id) => Ok(TableKey::UserData(id)),
+        }
+    }
+
+    pub(crate) fn to_gc(self) -> GcValue {
+        match self {
+            TableKey::Bool(b) => GcValue::Bool(b),
+            TableKey::Int(i) => GcValue::Int(i),
+            TableKey::Float(bits) => GcValue::Float(f64::from_bits(bits)),
+            TableKey::Str(id) => GcValue::Str(id),
+            TableKey::Table(id) => GcValue::Table(id),
+            TableKey::Func(id) => GcValue::Func(id),
+            TableKey::Thread(id) => GcValue::Thread(id),
+            TableKey::UserData(id) => GcValue::UserData(id),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct HashEntry {
+    pub(crate) key: TableKey,
+    pub(crate) value: GcValue,
+}
+
+const EMPTY_BUCKET: u32 = u32::MAX;
+
+#[inline]
+fn hash_table_key(tk: TableKey) -> u64 {
+    let raw: u64 = match tk {
+        TableKey::Bool(b) => (b as u64) ^ 0x100,
+        TableKey::Int(i) => (i as u64) ^ 0x200,
+        TableKey::Float(bits) => bits ^ 0x300,
+        TableKey::Str(id) => (id as u64) ^ 0x400,
+        TableKey::Table(id) => (id as u64) ^ 0x500,
+        TableKey::Func(id) => (id as u64) ^ 0x600,
+        TableKey::Thread(id) => (id as u64) ^ 0x700,
+        TableKey::UserData(id) => (id as u64) ^ 0x800,
+    };
+    raw.wrapping_mul(0x517C_C1B7_2722_0A95)
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ (bytes.len() as u64);
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Hybrid array + FxHash open-addressed ordered-tombstone hash table with Lua 5.4 `next()` and
+/// `#t` semantics.
+#[derive(Clone, Debug)]
+pub(crate) struct LuaTable {
+    pub(crate) array: Vec<GcValue>,
+    pub(crate) entries: Vec<HashEntry>,
+    pub(crate) buckets: Vec<u32>,
+    pub(crate) live_hash: usize,
+    pub(crate) has_hash_ints: bool,
+    pub(crate) metatable: Option<usize>,
+    /// Incremented whenever `entries` indices are compacted/invalidated (for inline field caches).
+    pub(crate) version: u32,
+}
+
+impl LuaTable {
+    pub(crate) fn new(array_hint: usize, hash_hint: usize) -> LuaTable {
+        let bucket_cap = if hash_hint == 0 {
+            0
+        } else {
+            (hash_hint * 2).next_power_of_two().max(8)
+        };
+        let buckets = if bucket_cap == 0 {
+            Vec::new()
+        } else {
+            vec![EMPTY_BUCKET; bucket_cap]
+        };
+        LuaTable {
+            array: Vec::with_capacity(array_hint),
+            entries: Vec::with_capacity(hash_hint),
+            buckets,
+            live_hash: 0,
+            has_hash_ints: false,
+            metatable: None,
+            version: 1,
+        }
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        96 + self.array.capacity() * 16 + self.entries.capacity() * 32 + self.buckets.capacity() * 4
+    }
+
+    #[inline]
+    fn find_entry(&self, tk: TableKey) -> Option<usize> {
+        let buckets = self.buckets.as_slice();
+        let cap = buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let entries = self.entries.as_slice();
+        let mask = cap - 1;
+        let mut slot = (hash_table_key(tk) as usize) & mask;
+        loop {
+            let idx = buckets[slot];
+            if idx == EMPTY_BUCKET {
+                return None;
+            }
+            if entries[idx as usize].key == tk {
+                return Some(idx as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn rehash_buckets(&mut self, new_cap: usize) {
+        let cap = new_cap.next_power_of_two().max(8);
+        let mask = cap - 1;
+        let mut buckets = vec![EMPTY_BUCKET; cap];
+        for (i, e) in self.entries.iter().enumerate() {
+            let mut slot = (hash_table_key(e.key) as usize) & mask;
+            while buckets[slot] != EMPTY_BUCKET {
+                slot = (slot + 1) & mask;
+            }
+            buckets[slot] = i as u32;
+        }
+        self.buckets = buckets;
+    }
+
+    #[inline]
+    pub(crate) fn raw_get(&self, key: GcValue) -> GcValue {
+        let Ok(tk) = TableKey::from_gc(key) else {
+            return GcValue::Nil;
+        };
+        if let TableKey::Int(i) = tk {
+            if i >= 1 && (i as usize) <= self.array.len() {
+                return self.array[(i - 1) as usize];
+            }
+        }
+        self.find_entry(tk)
+            .map_or(GcValue::Nil, |idx| self.entries[idx].value)
+    }
+
+    #[inline]
+    pub(crate) fn find_entry_str(&self, str_id: usize) -> Option<usize> {
+        let buckets = self.buckets.as_slice();
+        let cap = buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let entries = self.entries.as_slice();
+        let tk = TableKey::Str(str_id);
+        let mask = cap - 1;
+        let mut slot = (hash_table_key(tk) as usize) & mask;
+        loop {
+            let idx = buckets[slot];
+            if idx == EMPTY_BUCKET {
+                return None;
+            }
+            if entries[idx as usize].key == tk {
+                return Some(idx as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn raw_get_str(&self, str_id: usize) -> GcValue {
+        self.find_entry_str(str_id)
+            .map_or(GcValue::Nil, |idx| self.entries[idx].value)
+    }
+
+    pub(crate) fn raw_set(&mut self, key: GcValue, val: GcValue) -> Result<(), &'static str> {
+        let tk = TableKey::from_gc(key)?;
+        if let TableKey::Int(i) = tk {
+            if i >= 1 {
+                let ui = i as usize;
+                let alen = self.array.len();
+                if ui <= alen {
+                    self.array.as_mut_slice()[ui - 1] = val;
+                    return Ok(());
+                }
+                if ui == alen + 1
+                    && !val.is_nil()
+                    && (!self.has_hash_ints || self.find_entry(tk).is_none())
+                {
+                    self.array.push(val);
+                    return Ok(());
+                }
+            }
+        }
+
+        if let Some(idx) = self.find_entry(tk) {
+            let entries = self.entries.as_mut_slice();
+            let was_nil = entries[idx].value.is_nil();
+            let now_nil = val.is_nil();
+            entries[idx].value = val;
+            if was_nil && !now_nil {
+                self.live_hash += 1;
+            } else if !was_nil && now_nil && self.live_hash > 0 {
+                self.live_hash -= 1;
+            }
+            return Ok(());
+        }
+
+        if val.is_nil() {
+            return Ok(());
+        }
+
+        // Compact dead tombstones on fresh insertion if table grew sparse
+        if self.entries.len() > 64 && self.live_hash * 4 < self.entries.len() {
+            self.compact_hash();
+        }
+
+        if self.buckets.is_empty() || (self.entries.len() + 1) * 4 >= self.buckets.len() * 3 {
+            let next_cap = (self.buckets.len() * 2).max(8);
+            self.rehash_buckets(next_cap);
+        }
+
+        if matches!(tk, TableKey::Int(_)) {
+            self.has_hash_ints = true;
+        }
+        let idx = self.entries.len();
+        self.entries.push(HashEntry {
+            key: tk,
+            value: val,
+        });
+        let buckets = self.buckets.as_mut_slice();
+        let mask = buckets.len() - 1;
+        let mut slot = (hash_table_key(tk) as usize) & mask;
+        while buckets[slot] != EMPTY_BUCKET {
+            slot = (slot + 1) & mask;
+        }
+        buckets[slot] = idx as u32;
+        self.live_hash += 1;
+        Ok(())
+    }
+
+    fn compact_hash(&mut self) {
+        let mut new_entries = Vec::with_capacity(self.live_hash + 8);
+        let mut has_ints = false;
+        for entry in self.entries.iter() {
+            if !entry.value.is_nil() {
+                if matches!(entry.key, TableKey::Int(_)) {
+                    has_ints = true;
+                }
+                new_entries.push(*entry);
+            }
+        }
+        self.entries = new_entries;
+        self.has_hash_ints = has_ints;
+        self.version = self.version.wrapping_add(1);
+        let target_cap = (self.entries.len() * 2).next_power_of_two().max(8);
+        self.rehash_buckets(target_cap);
+    }
+
+    /// Computes a Lua 5.4 border (`#t` / `rawlen`).
+    pub(crate) fn raw_len(&self) -> usize {
+        let alen = self.array.len();
+        if alen > 0 && self.array[alen - 1].is_nil() {
+            // Binary search for a border inside `array`
+            let mut lo = 0usize;
+            let mut hi = alen;
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if self.array[mid - 1].is_nil() {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return lo;
+        }
+        // Check if hash part continues past `alen`
+        if self.live_hash == 0 {
+            return alen;
+        }
+        let next_key = (alen as i64).saturating_add(1);
+        if self.raw_get(GcValue::Int(next_key)).is_nil() {
+            return alen;
+        }
+        // Exponential search then binary search in hash part
+        let mut i = alen as u64;
+        let mut j = i.saturating_add(1);
+        while !self.raw_get(GcValue::Int(j as i64)).is_nil() {
+            i = j;
+            if j > (i64::MAX as u64) / 2 {
+                // Linear fallback near i64::MAX
+                while j < (i64::MAX as u64) && !self.raw_get(GcValue::Int((j + 1) as i64)).is_nil()
+                {
+                    j += 1;
+                }
+                return j as usize;
+            }
+            j *= 2;
+        }
+        while j - i > 1 {
+            let mid = i + (j - i) / 2;
+            if self.raw_get(GcValue::Int(mid as i64)).is_nil() {
+                j = mid;
+            } else {
+                i = mid;
+            }
+        }
+        i as usize
+    }
+
+    /// Implements Lua's `next(t, key)`.
+    pub(crate) fn next(&self, key: GcValue) -> Result<Option<(GcValue, GcValue)>, &'static str> {
+        let start_arr: Option<usize>;
+        let start_hash: usize;
+
+        if key.is_nil() {
+            start_arr = Some(0);
+            start_hash = 0;
+        } else {
+            let tk = TableKey::from_gc(key).map_err(|_| "invalid key to 'next'")?;
+            if let TableKey::Int(i) = tk {
+                if i >= 1 && (i as usize) <= self.array.len() {
+                    start_arr = Some(i as usize);
+                    start_hash = 0;
+                } else if let Some(idx) = self.find_entry(tk) {
+                    start_arr = None;
+                    start_hash = idx + 1;
+                } else {
+                    return Err("invalid key to 'next'");
+                }
+            } else if let Some(idx) = self.find_entry(tk) {
+                start_arr = None;
+                start_hash = idx + 1;
+            } else {
+                return Err("invalid key to 'next'");
+            }
+        }
+
+        if let Some(arr_idx) = start_arr {
+            for idx in arr_idx..self.array.len() {
+                if !self.array[idx].is_nil() {
+                    return Ok(Some((GcValue::Int((idx + 1) as i64), self.array[idx])));
+                }
+            }
+        }
+
+        for idx in start_hash..self.entries.len() {
+            let e = self.entries[idx];
+            if !e.value.is_nil() {
+                return Ok(Some((e.key.to_gc(), e.value)));
+            }
+        }
+
+        Ok(None)
+    }
+}
+
+/// Upvalue storage (either open pointing into a thread's stack or closed holding a value).
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Upvalue {
+    Open { thread_id: usize, stack_idx: usize },
+    Closed(GcValue),
+}
+
+/// Compiled Lua closure combining a shared [`Proto`] and captured upvalue IDs.
+#[derive(Clone, Debug)]
+pub(crate) struct LuaClosure {
+    pub(crate) proto: Rc<Proto>,
+    pub(crate) upvalues: Rc<Vec<usize>>,
+}
+
+/// Identifiers for all built-in Lua standard library functions and iterator closures.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BuiltinId {
+    // base
+    Assert,
+    CollectGarbage,
+    Dofile,
+    Error,
+    GetMetatable,
+    Ipairs,
+    IpairsAux,
+    Load,
+    LoadFile,
+    Next,
+    Pairs,
+    Pcall,
+    Print,
+    RawEqual,
+    RawGet,
+    RawLen,
+    RawSet,
+    Select,
+    SetMetatable,
+    ToNumber,
+    ToString,
+    Type,
+    Warn,
+    Xpcall,
+
+    // math
+    MathAbs,
+    MathAcos,
+    MathAsin,
+    MathAtan,
+    MathCeil,
+    MathCos,
+    MathDeg,
+    MathExp,
+    MathFloor,
+    MathFmod,
+    MathLog,
+    MathMax,
+    MathMin,
+    MathModf,
+    MathRad,
+    MathRandom,
+    MathRandomSeed,
+    MathSin,
+    MathSqrt,
+    MathTan,
+    MathToInteger,
+    MathType,
+    MathUlt,
+
+    // table
+    TableConcat,
+    TableInsert,
+    TableMove,
+    TablePack,
+    TableRemove,
+    TableSort,
+    TableUnpack,
+
+    // string
+    StringByte,
+    StringChar,
+    StringDump,
+    StringFind,
+    StringFormat,
+    StringGmatch,
+    StringGmatchIter,
+    StringGsub,
+    StringLen,
+    StringLower,
+    StringMatch,
+    StringPack,
+    StringPackSize,
+    StringRep,
+    StringReverse,
+    StringSub,
+    StringUnpack,
+    StringUpper,
+
+    // utf8
+    Utf8Char,
+    Utf8Codes,
+    Utf8CodesIter,
+    Utf8Codepoint,
+    Utf8Len,
+    Utf8Offset,
+
+    // coroutine
+    CoroClose,
+    CoroCreate,
+    CoroIsYieldable,
+    CoroResume,
+    CoroRunning,
+    CoroStatus,
+    CoroWrap,
+    CoroWrapIter,
+    CoroYield,
+
+    // package
+    Require,
+    PackageSearchPath,
+
+    // os (time + full)
+    OsClock,
+    OsDate,
+    OsDifftime,
+    OsExecute,
+    OsExit,
+    OsGetenv,
+    OsRemove,
+    OsRename,
+    OsSetLocale,
+    OsTime,
+    OsTmpName,
+
+    // io
+    IoClose,
+    IoFlush,
+    IoInput,
+    IoLines,
+    IoLinesIter,
+    IoOpen,
+    IoOutput,
+    IoRead,
+    IoTmpFile,
+    IoType,
+    IoWrite,
+    FileClose,
+    FileFlush,
+    FileLines,
+    FileRead,
+    FileSeek,
+    FileSetVBuf,
+    FileWrite,
+
+    // debug (safe subset)
+    DebugGetInfo,
+    DebugGetMetatable,
+    DebugGetUpvalue,
+    DebugSetMetatable,
+    DebugSetUpvalue,
+    DebugTraceback,
+    DebugUpvalueId,
+    DebugUpvalueJoin,
+}
+
+/// Callable function stored in [`GcHeap::funcs`].
+#[derive(Clone, Debug)]
+pub(crate) enum LuaFunc {
+    Closure(LuaClosure),
+    Builtin {
+        id: BuiltinId,
+        upvalues: Vec<GcValue>,
+    },
+    Host(usize),
+}
+
+/// Coroutine lifecycle status.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadStatus {
+    Suspended,
+    Running,
+    Normal,
+    Dead,
+}
+
+pub(crate) const FRAME_BOUNDARY: u8 = 1;
+pub(crate) const FRAME_PCALL: u8 = 2;
+pub(crate) const FRAME_VARARGS: u8 = 4;
+
+/// Single activation frame on a [`LuaThread`] call stack (compact, zero-`Drop` `Copy` POD).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct CallFrame {
+    pub(crate) func_id: u32,
+    pub(crate) base: u32,
+    pub(crate) pc: u32,
+    /// Caller stack index where return values should be written.
+    pub(crate) ret_dst: u32,
+    /// Number of varargs pushed onto [`LuaThread::vararg_pool`] by this frame (0 if none).
+    pub(crate) vararg_len: u32,
+    pub(crate) max_stack: u16,
+    pub(crate) expected_rets: u16,
+    pub(crate) flags: u8,
+}
+
+impl CallFrame {
+    #[inline]
+    pub(crate) fn is_boundary(&self) -> bool {
+        (self.flags & FRAME_BOUNDARY) != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_pcall(&self) -> bool {
+        (self.flags & FRAME_PCALL) != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_varargs(&self) -> bool {
+        (self.flags & FRAME_VARARGS) != 0
+    }
+}
+
+/// Stackful coroutine (Lua thread).
+#[derive(Clone, Debug)]
+pub(crate) struct LuaThread {
+    pub(crate) status: ThreadStatus,
+    pub(crate) stack: Vec<GcValue>,
+    pub(crate) top: usize,
+    /// Pre-allocated call frame buffer (`len >= 202`), active frames are `frames[..frame_len]`.
+    pub(crate) frames: Vec<CallFrame>,
+    pub(crate) frame_len: usize,
+    /// Flat LIFO vararg pool backing frames with `FRAME_VARARGS`.
+    pub(crate) vararg_pool: Vec<GcValue>,
+    /// Side stack of `(frame_index, handler)` for active `pcall` / `xpcall` frames.
+    pub(crate) pcall_handlers: Vec<(usize, GcValue)>,
+    pub(crate) open_upvalues: Vec<usize>,
+    /// Stack indices of active `<close>` to-be-closed variables (ascending).
+    pub(crate) tbc_slots: Vec<usize>,
+    pub(crate) is_main: bool,
+    /// Initial function to run on first `coroutine.resume`.
+    pub(crate) entry_func: Option<usize>,
+    pub(crate) started: bool,
+    /// Values passed out by `coroutine.yield`.
+    pub(crate) yield_values: Vec<GcValue>,
+    /// Saved return destination when suspended mid-call.
+    pub(crate) yield_ret_dst: usize,
+    pub(crate) yield_expected_rets: u16,
+    /// Whether this coroutine is waiting on a yield resume.
+    pub(crate) yielded: bool,
+    /// Uncaught error saved when coroutine died (returned once by `coroutine.close`).
+    pub(crate) close_error: Option<GcValue>,
+}
+
+impl LuaThread {
+    fn empty_frame() -> CallFrame {
+        CallFrame {
+            func_id: 0,
+            base: 0,
+            pc: 0,
+            ret_dst: 0,
+            vararg_len: 0,
+            max_stack: 0,
+            expected_rets: 0,
+            flags: 0,
+        }
+    }
+
+    pub(crate) fn new_main() -> LuaThread {
+        LuaThread {
+            status: ThreadStatus::Running,
+            stack: vec![GcValue::Nil; 256],
+            top: 0,
+            frames: vec![LuaThread::empty_frame(); 204],
+            frame_len: 0,
+            vararg_pool: Vec::new(),
+            pcall_handlers: Vec::new(),
+            open_upvalues: Vec::new(),
+            tbc_slots: Vec::new(),
+            is_main: true,
+            entry_func: None,
+            started: true,
+            yield_values: Vec::new(),
+            yield_ret_dst: 0,
+            yield_expected_rets: 0,
+            yielded: false,
+            close_error: None,
+        }
+    }
+
+    pub(crate) fn new_coroutine(entry_func: usize) -> LuaThread {
+        LuaThread {
+            status: ThreadStatus::Suspended,
+            stack: vec![GcValue::Nil; 64],
+            top: 0,
+            frames: vec![LuaThread::empty_frame(); 204],
+            frame_len: 0,
+            vararg_pool: Vec::new(),
+            pcall_handlers: Vec::new(),
+            open_upvalues: Vec::new(),
+            tbc_slots: Vec::new(),
+            is_main: false,
+            entry_func: Some(entry_func),
+            started: false,
+            yield_values: Vec::new(),
+            yield_ret_dst: 0,
+            yield_expected_rets: 0,
+            yielded: false,
+            close_error: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn active_frames(&self) -> &[CallFrame] {
+        &self.frames.as_slice()[..self.frame_len]
+    }
+
+    #[inline]
+    pub(crate) fn top_frame(&self) -> &CallFrame {
+        &self.frames.as_slice()[self.frame_len - 1]
+    }
+
+    #[inline]
+    pub(crate) fn top_frame_mut(&mut self) -> &mut CallFrame {
+        let idx = self.frame_len - 1;
+        &mut self.frames.as_mut_slice()[idx]
+    }
+
+    #[inline]
+    pub(crate) fn push_frame(&mut self, fr: CallFrame) {
+        let idx = self.frame_len;
+        if idx >= self.frames.len() {
+            self.frames.push(fr);
+        } else {
+            self.frames.as_mut_slice()[idx] = fr;
+        }
+        self.frame_len = idx + 1;
+    }
+
+    #[inline]
+    pub(crate) fn pop_frame(&mut self) -> CallFrame {
+        let idx = self.frame_len - 1;
+        self.frame_len = idx;
+        let fr = self.frames.as_slice()[idx];
+        if fr.has_varargs() {
+            let new_len = self
+                .vararg_pool
+                .len()
+                .saturating_sub(fr.vararg_len as usize);
+            self.vararg_pool.truncate(new_len);
+        }
+        if fr.has_pcall() {
+            if let Some(&(fi, _)) = self.pcall_handlers.last() {
+                if fi == idx {
+                    self.pcall_handlers.pop();
+                }
+            }
+        }
+        fr
+    }
+
+    pub(crate) fn pop_frame_with_pcall(&mut self) -> (CallFrame, Option<GcValue>) {
+        let idx = self.frame_len - 1;
+        self.frame_len = idx;
+        let fr = self.frames.as_slice()[idx];
+        if fr.has_varargs() {
+            let new_len = self
+                .vararg_pool
+                .len()
+                .saturating_sub(fr.vararg_len as usize);
+            self.vararg_pool.truncate(new_len);
+        }
+        let handler = if fr.has_pcall() {
+            if let Some(&(fi, h)) = self.pcall_handlers.last() {
+                if fi == idx {
+                    self.pcall_handlers.pop();
+                    Some(h)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (fr, handler)
+    }
+
+    pub(crate) fn truncate_frames(&mut self, target_depth: usize) {
+        if self.frame_len > target_depth {
+            let mut va_drop = 0usize;
+            for fr in self.frames[target_depth..self.frame_len].iter() {
+                if fr.has_varargs() {
+                    va_drop += fr.vararg_len as usize;
+                }
+            }
+            if va_drop > 0 {
+                let new_len = self.vararg_pool.len().saturating_sub(va_drop);
+                self.vararg_pool.truncate(new_len);
+            }
+            while self
+                .pcall_handlers
+                .last()
+                .is_some_and(|&(fi, _)| fi >= target_depth)
+            {
+                self.pcall_handlers.pop();
+            }
+            self.frame_len = target_depth;
+        }
+    }
+
+    pub(crate) fn live_stack_limit(&self) -> usize {
+        let mut lim = self.top;
+        for fr in self.active_frames().iter() {
+            let end = (fr.base as usize) + (fr.max_stack as usize);
+            if end > lim {
+                lim = end;
+            }
+        }
+        lim.min(self.stack.len())
+    }
+
+    pub(crate) fn ensure_stack(&mut self, needed: usize) {
+        if self.stack.len() < needed {
+            let target = (needed * 2).max(256);
+            self.stack.resize(target, GcValue::Nil);
+        }
+    }
+
+    pub(crate) fn status_str(&self) -> &'static str {
+        match self.status {
+            ThreadStatus::Suspended => "suspended",
+            ThreadStatus::Running => "running",
+            ThreadStatus::Normal => "normal",
+            ThreadStatus::Dead => "dead",
+        }
+    }
+}
+
+/// Host-owned opaque UserData object with optional metatable and user values.
+pub(crate) struct LuaUserData {
+    pub(crate) type_name: String,
+    pub(crate) data: Rc<RefCell<dyn Any>>,
+    pub(crate) metatable: Option<usize>,
+    pub(crate) user_values: Vec<GcValue>,
+}
+
+/// Shared host-root pinning table so host handles (`TableRef`, `FunctionRef`, etc.)
+/// remain alive across garbage collection cycles and auto-unroot on `Drop`.
+pub(crate) struct RootRegistry {
+    pub(crate) entries: HashMap<usize, GcValue>,
+    pub(crate) next_id: usize,
+}
+
+impl RootRegistry {
+    pub(crate) fn new() -> Rc<RefCell<RootRegistry>> {
+        Rc::new(RefCell::new(RootRegistry {
+            entries: HashMap::new(),
+            next_id: 1,
+        }))
+    }
+
+    pub(crate) fn pin(reg: &Rc<RefCell<RootRegistry>>, val: GcValue) -> Rc<RootToken> {
+        let mut r = reg.borrow_mut();
+        let id = r.next_id;
+        r.next_id += 1;
+        r.entries.insert(id, val);
+        Rc::new(RootToken {
+            id,
+            val,
+            registry: Rc::clone(reg),
+        })
+    }
+}
+
+/// RAII GC root handle shared via `Rc` inside public `*Ref` handles.
+pub(crate) struct RootToken {
+    id: usize,
+    pub(crate) val: GcValue,
+    registry: Rc<RefCell<RootRegistry>>,
+}
+
+impl Drop for RootToken {
+    fn drop(&mut self) {
+        self.registry.borrow_mut().entries.remove(&self.id);
+    }
+}
+
+pub(crate) struct GcSlot<T> {
+    pub(crate) marked: bool,
+    pub(crate) size_bytes: usize,
+    pub(crate) data: T,
+}
+
+/// Arena-based Mark-Sweep GC heap with byte-level memory limit enforcement.
+pub(crate) struct GcHeap {
+    pub(crate) strings: Vec<Option<GcSlot<Vec<u8>>>>,
+    pub(crate) free_strings: Vec<usize>,
+    pub(crate) intern_buckets: Vec<u32>,
+    pub(crate) live_strings: usize,
+
+    pub(crate) tables: Vec<Option<GcSlot<LuaTable>>>,
+    pub(crate) free_tables: Vec<usize>,
+
+    pub(crate) funcs: Vec<Option<GcSlot<LuaFunc>>>,
+    pub(crate) free_funcs: Vec<usize>,
+
+    pub(crate) upvalues: Vec<Option<GcSlot<Upvalue>>>,
+    pub(crate) free_upvalues: Vec<usize>,
+
+    pub(crate) threads: Vec<Option<GcSlot<LuaThread>>>,
+    pub(crate) free_threads: Vec<usize>,
+
+    pub(crate) userdata: Vec<Option<GcSlot<LuaUserData>>>,
+    pub(crate) free_userdata: Vec<usize>,
+
+    pub(crate) memory_bytes: usize,
+    pub(crate) memory_limit: Option<usize>,
+    pub(crate) gc_threshold: usize,
+    pub(crate) gc_paused: bool,
+
+    pub(crate) host_roots: Rc<RefCell<RootRegistry>>,
+}
+
+fn mark_proto_consts(proto: &Proto, worklist: &mut Vec<GcValue>) {
+    for &c in proto.gc_consts.iter() {
+        if matches!(c, GcValue::Str(_)) {
+            worklist.push(c);
+        }
+    }
+    for child in proto.child_protos.iter() {
+        mark_proto_consts(child, worklist);
+    }
+}
+
+impl GcHeap {
+    pub(crate) fn new() -> GcHeap {
+        GcHeap {
+            strings: Vec::new(),
+            free_strings: Vec::new(),
+            intern_buckets: vec![EMPTY_BUCKET; 256],
+            live_strings: 0,
+            tables: Vec::new(),
+            free_tables: Vec::new(),
+            funcs: Vec::new(),
+            free_funcs: Vec::new(),
+            upvalues: Vec::new(),
+            free_upvalues: Vec::new(),
+            threads: Vec::new(),
+            free_threads: Vec::new(),
+            userdata: Vec::new(),
+            free_userdata: Vec::new(),
+            memory_bytes: 0,
+            memory_limit: None,
+            gc_threshold: 256 * 1024,
+            gc_paused: false,
+            host_roots: RootRegistry::new(),
+        }
+    }
+
+    pub(crate) fn check_memory(&self, extra: usize) -> LuaResult<()> {
+        if let Some(limit) = self.memory_limit {
+            if self.memory_bytes.saturating_add(extra) > limit {
+                return Err(LuaError::MemoryLimit { limit });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn should_collect(&self) -> bool {
+        if self.gc_paused {
+            return false;
+        }
+        if let Some(limit) = self.memory_limit {
+            if self.memory_bytes * 4 >= limit * 3 {
+                return true;
+            }
+        }
+        self.memory_bytes >= self.gc_threshold
+    }
+
+    #[inline]
+    pub(crate) fn lookup_bytes(&self, bytes: &[u8]) -> Option<usize> {
+        let buckets = self.intern_buckets.as_slice();
+        let cap = buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let strings = self.strings.as_slice();
+        let mask = cap - 1;
+        let mut slot = (hash_bytes(bytes) as usize) & mask;
+        loop {
+            let sid = buckets[slot];
+            if sid == EMPTY_BUCKET {
+                return None;
+            }
+            if let Some(s) = &strings[sid as usize] {
+                if s.data.as_slice() == bytes {
+                    return Some(sid as usize);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn rebuild_intern_table(&mut self, new_cap: usize) {
+        let cap = new_cap.next_power_of_two().max(256);
+        let mask = cap - 1;
+        let mut buckets = vec![EMPTY_BUCKET; cap];
+        for (i, slot_opt) in self.strings.iter().enumerate() {
+            if let Some(s) = slot_opt {
+                let mut pos = (hash_bytes(&s.data) as usize) & mask;
+                while buckets[pos] != EMPTY_BUCKET {
+                    pos = (pos + 1) & mask;
+                }
+                buckets[pos] = i as u32;
+            }
+        }
+        self.intern_buckets = buckets;
+    }
+
+    #[inline]
+    pub(crate) fn alloc_bytes(&mut self, bytes: &[u8]) -> LuaResult<usize> {
+        if let Some(id) = self.lookup_bytes(bytes) {
+            return Ok(id);
+        }
+        self.insert_new_string(bytes.to_vec())
+    }
+
+    pub(crate) fn alloc_string(&mut self, bytes: Vec<u8>) -> LuaResult<usize> {
+        if let Some(id) = self.lookup_bytes(&bytes) {
+            return Ok(id);
+        }
+        self.insert_new_string(bytes)
+    }
+
+    fn insert_new_string(&mut self, bytes: Vec<u8>) -> LuaResult<usize> {
+        let size = bytes.len() + 48;
+        self.check_memory(size)?;
+        let h = hash_bytes(&bytes);
+        let id = if let Some(slot_id) = self.free_strings.pop() {
+            self.strings[slot_id] = Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: bytes,
+            });
+            slot_id
+        } else {
+            let slot_id = self.strings.len();
+            self.strings.push(Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: bytes,
+            }));
+            slot_id
+        };
+        self.live_strings += 1;
+        if self.live_strings * 4 >= self.intern_buckets.len() * 3 {
+            let next_cap = self.intern_buckets.len() * 2;
+            self.rebuild_intern_table(next_cap);
+        } else {
+            let mask = self.intern_buckets.len() - 1;
+            let mut pos = (h as usize) & mask;
+            while self.intern_buckets[pos] != EMPTY_BUCKET {
+                pos = (pos + 1) & mask;
+            }
+            self.intern_buckets[pos] = id as u32;
+        }
+        self.memory_bytes += size;
+        Ok(id)
+    }
+
+    #[inline]
+    pub(crate) fn alloc_str(&mut self, s: &str) -> LuaResult<usize> {
+        self.alloc_bytes(s.as_bytes())
+    }
+
+    /// Preloads all `ConstValue` entries of `proto` (and nested child protos) into
+    /// `gc_consts` and `child_protos: Vec<Rc<Proto>>` once at chunk load time.
+    pub(crate) fn materialize_proto(&mut self, proto: &mut Proto) -> LuaResult<()> {
+        let mut gc_consts = Vec::with_capacity(proto.constants.len());
+        for c in proto.constants.iter() {
+            let gv = match c {
+                crate::bytecode::ConstValue::Nil => GcValue::Nil,
+                crate::bytecode::ConstValue::Bool(b) => GcValue::Bool(*b),
+                crate::bytecode::ConstValue::Int(i) => GcValue::Int(*i),
+                crate::bytecode::ConstValue::Float(f) => GcValue::Float(*f),
+                crate::bytecode::ConstValue::Str(bytes) => {
+                    let id = self.alloc_string(bytes.clone())?;
+                    GcValue::Str(id)
+                }
+            };
+            gc_consts.push(gv);
+        }
+        proto.gc_consts = gc_consts;
+        proto.encode_fast_code();
+
+        let raw_children = std::mem::take(&mut proto.protos);
+        let mut children = Vec::with_capacity(raw_children.len());
+        for mut child in raw_children {
+            self.materialize_proto(&mut child)?;
+            children.push(Rc::new(child));
+        }
+        proto.child_protos = children;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn get_string(&self, id: usize) -> &[u8] {
+        match self.strings.get(id) {
+            Some(Some(slot)) => &slot.data,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn alloc_table(&mut self, array_hint: usize, hash_hint: usize) -> LuaResult<usize> {
+        let tbl = LuaTable::new(array_hint, hash_hint);
+        let size = tbl.estimated_bytes();
+        self.check_memory(size)?;
+        let id = if let Some(slot_id) = self.free_tables.pop() {
+            self.tables[slot_id] = Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: tbl,
+            });
+            slot_id
+        } else {
+            let slot_id = self.tables.len();
+            self.tables.push(Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: tbl,
+            }));
+            slot_id
+        };
+        self.memory_bytes += size;
+        Ok(id)
+    }
+
+    pub(crate) fn update_table_memory(&mut self, id: usize) -> LuaResult<()> {
+        if let Some(Some(slot)) = self.tables.get_mut(id) {
+            let new_size = slot.data.estimated_bytes();
+            let old_size = slot.size_bytes;
+            if new_size > old_size {
+                let delta = new_size - old_size;
+                if let Some(limit) = self.memory_limit {
+                    if self.memory_bytes.saturating_add(delta) > limit {
+                        return Err(LuaError::MemoryLimit { limit });
+                    }
+                }
+                self.memory_bytes += delta;
+                slot.size_bytes = new_size;
+            } else if old_size > new_size {
+                self.memory_bytes = self.memory_bytes.saturating_sub(old_size - new_size);
+                slot.size_bytes = new_size;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn get_table(&self, id: usize) -> &LuaTable {
+        &self.tables[id].as_ref().expect("live table").data
+    }
+
+    #[inline]
+    pub(crate) fn get_table_mut(&mut self, id: usize) -> &mut LuaTable {
+        &mut self.tables[id].as_mut().expect("live table").data
+    }
+
+    pub(crate) fn alloc_func(&mut self, func: LuaFunc) -> LuaResult<usize> {
+        let size = match &func {
+            LuaFunc::Closure(c) => 64 + c.upvalues.len() * 8,
+            LuaFunc::Builtin { upvalues, .. } => 48 + upvalues.len() * 16,
+            LuaFunc::Host(_) => 48,
+        };
+        self.check_memory(size)?;
+        let id = if let Some(slot_id) = self.free_funcs.pop() {
+            self.funcs[slot_id] = Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: func,
+            });
+            slot_id
+        } else {
+            let slot_id = self.funcs.len();
+            self.funcs.push(Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: func,
+            }));
+            slot_id
+        };
+        self.memory_bytes += size;
+        Ok(id)
+    }
+
+    #[inline]
+    pub(crate) fn get_closure(&self, func_id: usize) -> &LuaClosure {
+        match self.get_func(func_id) {
+            LuaFunc::Closure(c) => c,
+            _ => unreachable!("expected Lua closure"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_func(&self, id: usize) -> &LuaFunc {
+        &self.funcs[id].as_ref().expect("live func").data
+    }
+
+    #[inline]
+    pub(crate) fn get_func_mut(&mut self, id: usize) -> &mut LuaFunc {
+        &mut self.funcs[id].as_mut().expect("live func").data
+    }
+
+    pub(crate) fn alloc_upvalue(&mut self, uv: Upvalue) -> LuaResult<usize> {
+        let size = 32usize;
+        self.check_memory(size)?;
+        let id = if let Some(slot_id) = self.free_upvalues.pop() {
+            self.upvalues[slot_id] = Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: uv,
+            });
+            slot_id
+        } else {
+            let slot_id = self.upvalues.len();
+            self.upvalues.push(Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: uv,
+            }));
+            slot_id
+        };
+        self.memory_bytes += size;
+        Ok(id)
+    }
+
+    #[inline]
+    pub(crate) fn get_upvalue(&self, id: usize) -> Upvalue {
+        self.upvalues[id].as_ref().expect("live upvalue").data
+    }
+
+    pub(crate) fn set_upvalue(&mut self, id: usize, uv: Upvalue) {
+        if let Some(Some(slot)) = self.upvalues.get_mut(id) {
+            slot.data = uv;
+        }
+    }
+
+    pub(crate) fn alloc_thread(&mut self, thread: LuaThread) -> LuaResult<usize> {
+        let size = 256usize;
+        self.check_memory(size)?;
+        let id = if let Some(slot_id) = self.free_threads.pop() {
+            self.threads[slot_id] = Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: thread,
+            });
+            slot_id
+        } else {
+            let slot_id = self.threads.len();
+            self.threads.push(Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: thread,
+            }));
+            slot_id
+        };
+        self.memory_bytes += size;
+        Ok(id)
+    }
+
+    #[inline]
+    pub(crate) fn get_thread(&self, id: usize) -> &LuaThread {
+        &self.threads[id].as_ref().expect("live thread").data
+    }
+
+    #[inline]
+    pub(crate) fn get_thread_mut(&mut self, id: usize) -> &mut LuaThread {
+        &mut self.threads[id].as_mut().expect("live thread").data
+    }
+
+    pub(crate) fn alloc_userdata(&mut self, ud: LuaUserData) -> LuaResult<usize> {
+        let size = 96 + ud.type_name.len() + ud.user_values.len() * 16;
+        self.check_memory(size)?;
+        let id = if let Some(slot_id) = self.free_userdata.pop() {
+            self.userdata[slot_id] = Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: ud,
+            });
+            slot_id
+        } else {
+            let slot_id = self.userdata.len();
+            self.userdata.push(Some(GcSlot {
+                marked: false,
+                size_bytes: size,
+                data: ud,
+            }));
+            slot_id
+        };
+        self.memory_bytes += size;
+        Ok(id)
+    }
+
+    pub(crate) fn get_userdata(&self, id: usize) -> &LuaUserData {
+        &self.userdata[id].as_ref().expect("live userdata").data
+    }
+
+    pub(crate) fn get_userdata_mut(&mut self, id: usize) -> &mut LuaUserData {
+        &mut self.userdata[id].as_mut().expect("live userdata").data
+    }
+
+    /// Runs a full Stop-the-World Mark-Sweep garbage collection cycle from `roots`.
+    /// Returns the list of collected host function IDs so the VM can drop them.
+    pub(crate) fn collect_garbage(&mut self, roots: &[GcValue]) -> Vec<usize> {
+        // 1. Reset mark bits
+        for slot in self.strings.iter_mut().flatten() {
+            slot.marked = false;
+        }
+        for slot in self.tables.iter_mut().flatten() {
+            slot.marked = false;
+        }
+        for slot in self.funcs.iter_mut().flatten() {
+            slot.marked = false;
+        }
+        for slot in self.upvalues.iter_mut().flatten() {
+            slot.marked = false;
+        }
+        for slot in self.threads.iter_mut().flatten() {
+            slot.marked = false;
+        }
+        for slot in self.userdata.iter_mut().flatten() {
+            slot.marked = false;
+        }
+
+        // 2. Seed worklist from explicit VM roots and pinned host roots
+        let mut worklist: Vec<GcValue> = roots.to_vec();
+        {
+            let reg = self.host_roots.borrow();
+            for &val in reg.entries.values() {
+                worklist.push(val);
+            }
+        }
+
+        // 3. Mark transitive closure (tracking weak tables for `__mode`)
+        let mode_str_id = self.lookup_bytes(b"__mode");
+        let mut weak_tables: Vec<(usize, bool, bool)> = Vec::new();
+
+        loop {
+            while let Some(val) = worklist.pop() {
+                match val {
+                    GcValue::Nil | GcValue::Bool(_) | GcValue::Int(_) | GcValue::Float(_) => {}
+                    GcValue::Str(id) => {
+                        if let Some(Some(slot)) = self.strings.get_mut(id) {
+                            slot.marked = true;
+                        }
+                    }
+                    GcValue::Table(id) => {
+                        let already = matches!(&self.tables[id], Some(s) if s.marked);
+                        if already {
+                            continue;
+                        }
+                        let (mt_opt, weak_k, weak_v) = self.inspect_table_weakness(id, mode_str_id);
+                        if let Some(Some(slot)) = self.tables.get_mut(id) {
+                            slot.marked = true;
+                            if let Some(mt) = mt_opt {
+                                worklist.push(GcValue::Table(mt));
+                            }
+                            if weak_k || weak_v {
+                                weak_tables.push((id, weak_k, weak_v));
+                            }
+                            if !weak_v {
+                                for &v in slot.data.array.iter() {
+                                    if !v.is_nil() {
+                                        worklist.push(v);
+                                    }
+                                }
+                            }
+                            for e in slot.data.entries.iter() {
+                                if !e.value.is_nil() {
+                                    if !weak_k {
+                                        worklist.push(e.key.to_gc());
+                                    }
+                                    if !weak_v && !weak_k {
+                                        worklist.push(e.value);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GcValue::Func(id) => {
+                        if let Some(Some(slot)) = self.funcs.get_mut(id) {
+                            if slot.marked {
+                                continue;
+                            }
+                            slot.marked = true;
+                            match &slot.data {
+                                LuaFunc::Closure(c) => {
+                                    let uvs = c.upvalues.clone();
+                                    let proto = Rc::clone(&c.proto);
+                                    for &uv_id in uvs.iter() {
+                                        self.mark_upvalue(uv_id, &mut worklist);
+                                    }
+                                    mark_proto_consts(&proto, &mut worklist);
+                                }
+                                LuaFunc::Builtin { upvalues, .. } => {
+                                    for &v in upvalues.iter() {
+                                        worklist.push(v);
+                                    }
+                                }
+                                LuaFunc::Host(_) => {}
+                            }
+                        }
+                    }
+                    GcValue::Thread(id) => {
+                        if let Some(Some(slot)) = self.threads.get_mut(id) {
+                            if slot.marked {
+                                continue;
+                            }
+                            slot.marked = true;
+                            if let Some(ef) = slot.data.entry_func {
+                                worklist.push(GcValue::Func(ef));
+                            }
+                            let live_lim = slot.data.live_stack_limit();
+                            for &v in slot.data.stack[..live_lim].iter() {
+                                if !v.is_nil() {
+                                    worklist.push(v);
+                                }
+                            }
+                            for &v in slot.data.vararg_pool.iter() {
+                                if !v.is_nil() {
+                                    worklist.push(v);
+                                }
+                            }
+                            for &(_, h) in slot.data.pcall_handlers.iter() {
+                                if !h.is_nil() {
+                                    worklist.push(h);
+                                }
+                            }
+                            for &v in slot.data.yield_values.iter() {
+                                if !v.is_nil() {
+                                    worklist.push(v);
+                                }
+                            }
+                            if let Some(ce) = slot.data.close_error {
+                                worklist.push(ce);
+                            }
+                            let mut frame_funcs = Vec::new();
+                            for fr in slot.data.active_frames().iter() {
+                                frame_funcs.push(fr.func_id as usize);
+                            }
+                            let open_uvs = slot.data.open_upvalues.clone();
+                            for fid in frame_funcs {
+                                worklist.push(GcValue::Func(fid));
+                            }
+                            for uv_id in open_uvs {
+                                self.mark_upvalue(uv_id, &mut worklist);
+                            }
+                        }
+                    }
+                    GcValue::UserData(id) => {
+                        if let Some(Some(slot)) = self.userdata.get_mut(id) {
+                            if slot.marked {
+                                continue;
+                            }
+                            slot.marked = true;
+                            if let Some(mt) = slot.data.metatable {
+                                worklist.push(GcValue::Table(mt));
+                            }
+                            for &v in slot.data.user_values.iter() {
+                                if !v.is_nil() {
+                                    worklist.push(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Ephemeron propagation: for weak-key / strong-value tables, mark value if key is alive
+            let mut propagated = false;
+            for &(tid, weak_k, weak_v) in weak_tables.iter() {
+                if weak_k && !weak_v {
+                    let pairs: Vec<(GcValue, GcValue)> = match &self.tables[tid] {
+                        Some(slot) => slot
+                            .data
+                            .entries
+                            .iter()
+                            .filter(|e| !e.value.is_nil())
+                            .map(|e| (e.key.to_gc(), e.value))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    for (k, v) in pairs {
+                        if self.is_alive_for_weak(k) && !self.is_alive_for_weak(v) {
+                            worklist.push(v);
+                            propagated = true;
+                        }
+                    }
+                }
+            }
+            if !propagated {
+                break;
+            }
+        }
+
+        // Clear dead weak entries before sweeping
+        for &(tid, weak_k, weak_v) in weak_tables.iter() {
+            let mut dead_arr = Vec::new();
+            let mut dead_hash = Vec::new();
+            if let Some(Some(slot)) = self.tables.get(tid) {
+                if weak_v {
+                    for (i, &v) in slot.data.array.iter().enumerate() {
+                        if !v.is_nil() && !self.is_alive_for_weak(v) {
+                            dead_arr.push(i);
+                        }
+                    }
+                }
+                for (i, e) in slot.data.entries.iter().enumerate() {
+                    if !e.value.is_nil() {
+                        let k_dead = weak_k && !self.is_alive_for_weak(e.key.to_gc());
+                        let v_dead = weak_v && !self.is_alive_for_weak(e.value);
+                        if k_dead || v_dead {
+                            dead_hash.push(i);
+                        }
+                    }
+                }
+            }
+            if let Some(Some(slot)) = self.tables.get_mut(tid) {
+                for i in dead_arr {
+                    slot.data.array[i] = GcValue::Nil;
+                }
+                for i in dead_hash {
+                    slot.data.entries[i].value = GcValue::Nil;
+                    if slot.data.live_hash > 0 {
+                        slot.data.live_hash -= 1;
+                    }
+                }
+            }
+        }
+
+        // 4. Sweep unreachable objects
+        let mut dead_host_fns = Vec::new();
+
+        let mut swept_strings = false;
+        for i in 0..self.strings.len() {
+            let dead = matches!(&self.strings[i], Some(s) if !s.marked);
+            if dead {
+                if let Some(slot) = self.strings[i].take() {
+                    self.memory_bytes = self.memory_bytes.saturating_sub(slot.size_bytes);
+                    self.live_strings = self.live_strings.saturating_sub(1);
+                    self.free_strings.push(i);
+                    swept_strings = true;
+                }
+            }
+        }
+        if swept_strings {
+            let target_cap = (self.live_strings * 2).next_power_of_two().max(256);
+            self.rebuild_intern_table(target_cap);
+        }
+        for i in 0..self.tables.len() {
+            let dead = matches!(&self.tables[i], Some(s) if !s.marked);
+            if dead {
+                if let Some(slot) = self.tables[i].take() {
+                    self.memory_bytes = self.memory_bytes.saturating_sub(slot.size_bytes);
+                    self.free_tables.push(i);
+                }
+            }
+        }
+        for i in 0..self.funcs.len() {
+            let dead = matches!(&self.funcs[i], Some(s) if !s.marked);
+            if dead {
+                if let Some(slot) = self.funcs[i].take() {
+                    self.memory_bytes = self.memory_bytes.saturating_sub(slot.size_bytes);
+                    if let LuaFunc::Host(hid) = slot.data {
+                        dead_host_fns.push(hid);
+                    }
+                    self.free_funcs.push(i);
+                }
+            }
+        }
+        for i in 0..self.upvalues.len() {
+            let dead = matches!(&self.upvalues[i], Some(s) if !s.marked);
+            if dead {
+                if let Some(slot) = self.upvalues[i].take() {
+                    self.memory_bytes = self.memory_bytes.saturating_sub(slot.size_bytes);
+                    self.free_upvalues.push(i);
+                }
+            }
+        }
+        for i in 0..self.threads.len() {
+            let dead = matches!(&self.threads[i], Some(s) if !s.marked);
+            if dead {
+                if let Some(slot) = self.threads[i].take() {
+                    self.memory_bytes = self.memory_bytes.saturating_sub(slot.size_bytes);
+                    self.free_threads.push(i);
+                }
+            } else if let Some(slot) = self.threads[i].as_mut() {
+                // Scrub inactive stack tail so stale IDs from dead objects are never re-seen
+                // when future calls skip per-call nil-clearing.
+                let lim = slot.data.live_stack_limit();
+                for v in slot.data.stack[lim..].iter_mut() {
+                    *v = GcValue::Nil;
+                }
+            }
+        }
+        for i in 0..self.userdata.len() {
+            let dead = matches!(&self.userdata[i], Some(s) if !s.marked);
+            if dead {
+                if let Some(slot) = self.userdata[i].take() {
+                    self.memory_bytes = self.memory_bytes.saturating_sub(slot.size_bytes);
+                    self.free_userdata.push(i);
+                }
+            }
+        }
+
+        // Adjust next GC threshold (2x live bytes, minimum 128 KB)
+        self.gc_threshold = (self.memory_bytes * 2).max(128 * 1024);
+        dead_host_fns
+    }
+
+    fn inspect_table_weakness(
+        &self,
+        tid: usize,
+        mode_str_id: Option<usize>,
+    ) -> (Option<usize>, bool, bool) {
+        let mt = self.tables[tid].as_ref().and_then(|s| s.data.metatable);
+        let (Some(mt_id), Some(mk)) = (mt, mode_str_id) else {
+            return (mt, false, false);
+        };
+        let mode_val = self
+            .tables
+            .get(mt_id)
+            .and_then(|s| s.as_ref())
+            .map_or(GcValue::Nil, |s| s.data.raw_get(GcValue::Str(mk)));
+        if let GcValue::Str(sid) = mode_val {
+            let bytes = self.get_string(sid);
+            (mt, bytes.contains(&b'k'), bytes.contains(&b'v'))
+        } else {
+            (mt, false, false)
+        }
+    }
+
+    fn is_alive_for_weak(&self, val: GcValue) -> bool {
+        match val {
+            // Primitives and strings are value types in Lua weak tables (not cleared)
+            GcValue::Nil
+            | GcValue::Bool(_)
+            | GcValue::Int(_)
+            | GcValue::Float(_)
+            | GcValue::Str(_) => true,
+            GcValue::Table(id) => matches!(&self.tables[id], Some(s) if s.marked),
+            GcValue::Func(id) => matches!(&self.funcs[id], Some(s) if s.marked),
+            GcValue::Thread(id) => matches!(&self.threads[id], Some(s) if s.marked),
+            GcValue::UserData(id) => matches!(&self.userdata[id], Some(s) if s.marked),
+        }
+    }
+
+    fn mark_upvalue(&mut self, uv_id: usize, worklist: &mut Vec<GcValue>) {
+        if let Some(Some(slot)) = self.upvalues.get_mut(uv_id) {
+            if slot.marked {
+                return;
+            }
+            slot.marked = true;
+            match slot.data {
+                Upvalue::Closed(v) => {
+                    if !v.is_nil() {
+                        worklist.push(v);
+                    }
+                }
+                Upvalue::Open { thread_id, .. } => {
+                    worklist.push(GcValue::Thread(thread_id));
+                }
+            }
+        }
+    }
+}

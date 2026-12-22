@@ -1,0 +1,495 @@
+//! Register-based Lua 5.4 bytecode instructions and function prototype metadata.
+
+/// Sentinel count meaning "all available results / open stack top".
+pub(crate) const MULTRET: u16 = u16::MAX;
+
+/// Constant pool entry stored inside a compiled [`Proto`].
+#[derive(Clone, Debug)]
+pub(crate) enum ConstValue {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(Vec<u8>),
+}
+
+/// Upvalue descriptor inside a compiled [`Proto`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct UpvalueDesc {
+    /// If true, captures local register `index` of the immediately enclosing function;
+    /// otherwise captures upvalue `index` of the enclosing function.
+    pub(crate) in_stack: bool,
+    pub(crate) index: u16,
+}
+
+/// Register-based bytecode instructions executed by the Lua 5.4 VM.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Op {
+    /// `R[dst] = R[src]`
+    Move {
+        dst: u16,
+        src: u16,
+    },
+    /// `R[dst] = K[idx]`
+    LoadConst {
+        dst: u16,
+        idx: u32,
+    },
+    /// `R[dst..dst+count] = nil`
+    LoadNil {
+        dst: u16,
+        count: u16,
+    },
+    /// `R[dst] = bool`
+    LoadBool {
+        dst: u16,
+        value: bool,
+    },
+    /// `R[dst] = int` (small immediate)
+    LoadInt {
+        dst: u16,
+        value: i32,
+    },
+
+    /// `R[dst] = UpVal[idx]`
+    GetUpval {
+        dst: u16,
+        idx: u16,
+    },
+    /// `UpVal[idx] = R[src]`
+    SetUpval {
+        idx: u16,
+        src: u16,
+    },
+
+    /// `R[dst] = R[table][R[key]]`
+    GetTable {
+        dst: u16,
+        table: u16,
+        key: u16,
+    },
+    /// `R[table][R[key]] = R[val]`
+    SetTable {
+        table: u16,
+        key: u16,
+        val: u16,
+    },
+    /// `R[dst] = R[table][K[key_const]]`
+    GetField {
+        dst: u16,
+        table: u16,
+        key_const: u32,
+    },
+    /// `R[table][K[key_const]] = R[val]`
+    SetField {
+        table: u16,
+        key_const: u32,
+        val: u16,
+    },
+    /// `R[dst] = UpVal[upval][K[key_const]]` (fast global read via `_ENV`)
+    GetTabUp {
+        dst: u16,
+        upval: u16,
+        key_const: u32,
+    },
+    /// `UpVal[upval][K[key_const]] = R[val]` (fast global write via `_ENV`)
+    SetTabUp {
+        upval: u16,
+        key_const: u32,
+        val: u16,
+    },
+
+    /// `R[dst] = {}`
+    NewTable {
+        dst: u16,
+        array_hint: u16,
+        hash_hint: u16,
+    },
+    /// Sets `R[table][offset + 1 ..]` from `R[start .. start + count]` (or up to `top` if
+    /// `MULTRET`).
+    SetList {
+        table: u16,
+        start: u16,
+        count: u16,
+        offset: u32,
+    },
+
+    /// `R[dst+1] = R[obj]; R[dst] = R[obj][K[method_const]]`
+    SelfOp {
+        dst: u16,
+        obj: u16,
+        method_const: u32,
+    },
+
+    // Binary arithmetic / bitwise / string / comparison operations
+    Add {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Sub {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Mul {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    AddImm {
+        dst: u16,
+        lhs: u16,
+        imm: i32,
+    },
+    SubImm {
+        dst: u16,
+        lhs: u16,
+        imm: i32,
+    },
+    MulImm {
+        dst: u16,
+        lhs: u16,
+        imm: i32,
+    },
+    Div {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    IDiv {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Mod {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Pow {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    BitAnd {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    BitOr {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    BitXor {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Shl {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Shr {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Concat {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Eq {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Ne {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Lt {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+    Le {
+        dst: u16,
+        lhs: u16,
+        rhs: u16,
+    },
+
+    // Unary operations
+    Neg {
+        dst: u16,
+        src: u16,
+    },
+    Not {
+        dst: u16,
+        src: u16,
+    },
+    Len {
+        dst: u16,
+        src: u16,
+    },
+    BitNot {
+        dst: u16,
+        src: u16,
+    },
+
+    // Control flow
+    /// Unconditional jump to absolute instruction index `target`.
+    Jump {
+        target: u32,
+    },
+    /// Jump to `target` if `R[reg]` is falsy (`nil` or `false`).
+    JumpIfFalse {
+        reg: u16,
+        target: u32,
+    },
+    /// Jump to `target` if `R[reg]` is truthy.
+    JumpIfTrue {
+        reg: u16,
+        target: u32,
+    },
+    /// Jump to `target` if `!(R[lhs] < imm)`.
+    JumpIfGeImm {
+        lhs: u16,
+        imm: i32,
+        target: u32,
+    },
+    /// Jump to `target` if `!(R[lhs] <= imm)`.
+    JumpIfGtImm {
+        lhs: u16,
+        imm: i32,
+        target: u32,
+    },
+
+    // Numeric for loop:
+    // Registers: `base` = init/internal idx, `base+1` = limit, `base+2` = step, `base+3` =
+    // external loop var
+    ForPrep {
+        base: u16,
+        exit_target: u32,
+    },
+    ForLoop {
+        base: u16,
+        body_target: u32,
+    },
+    /// Specialized numeric `for` loop with literal step `1` and read-only, non-captured loop
+    /// variable aliased directly to `R[base]`.
+    ForLoopStep1 {
+        base: u16,
+        body_target: u32,
+    },
+
+    // Generic for loop:
+    // Registers: `base` = iterator fn, `base+1` = state, `base+2` = control, `base+3` = closing
+    // var (TBC), `base+4 .. base+4+nvars` = loop variables
+    TForPrep {
+        base: u16,
+    },
+    TForCall {
+        base: u16,
+        nvars: u16,
+    },
+    TForLoop {
+        base: u16,
+        body_target: u32,
+    },
+
+    // Functions, calls, closures, upvalues, to-be-closed
+    /// Creates closure from `protos[proto_idx]` into `R[dst]`.
+    Closure {
+        dst: u16,
+        proto_idx: u32,
+    },
+    /// Calls `R[func]` with `nargs` args (`MULTRET` = open top) expecting `nrets` results
+    /// (`MULTRET` = open top).
+    Call {
+        func: u16,
+        nargs: u16,
+        nrets: u16,
+    },
+    /// Tail-calls `R[func]` with `nargs` args (`MULTRET` = open top).
+    TailCall {
+        func: u16,
+        nargs: u16,
+    },
+    /// Returns `count` values starting at `R[start]` (`MULTRET` = up to open top).
+    Return {
+        start: u16,
+        count: u16,
+    },
+    /// Copies `nrets` varargs (`MULTRET` = all) into `R[dst..]`.
+    Vararg {
+        dst: u16,
+        nrets: u16,
+    },
+    /// Marks `R[reg]` as a to-be-closed (`<close>`) variable.
+    MarkTbc {
+        reg: u16,
+    },
+    /// Closes all open upvalues and to-be-closed variables with register `>= from_reg`.
+    Close {
+        from_reg: u16,
+    },
+}
+
+/// Compiled Lua 5.4 function prototype.
+#[derive(Clone, Debug)]
+pub(crate) struct Proto {
+    pub(crate) source: String,
+    pub(crate) name: String,
+    pub(crate) line_defined: u32,
+    pub(crate) num_params: u16,
+    pub(crate) is_vararg: bool,
+    pub(crate) max_stack: u16,
+    pub(crate) code: Vec<Op>,
+    /// Compact 64-bit packed fast-path instruction stream (`OP_SLOW` falls back to `code[pc]`).
+    pub(crate) fast_code: Vec<u64>,
+    pub(crate) lines: Vec<u32>,
+    pub(crate) constants: Vec<ConstValue>,
+    pub(crate) gc_consts: Vec<crate::value::GcValue>,
+    pub(crate) upvalues: Vec<UpvalueDesc>,
+    pub(crate) upvalue_names: Vec<String>,
+    pub(crate) protos: Vec<Proto>,
+    pub(crate) child_protos: Vec<std::rc::Rc<Proto>>,
+}
+
+// Dense fast-path opcode tags packed in bits 0..8 of `fast_code: Vec<u64>`,
+// ordered with the hottest opcodes first (0..=7) for minimal branch depth.
+pub(crate) const OP_FOR_LOOP_STEP1: u8 = 0;
+pub(crate) const OP_ADD: u8 = 1;
+pub(crate) const OP_SUB_IMM: u8 = 2;
+pub(crate) const OP_JUMP_IF_GE_IMM: u8 = 3;
+pub(crate) const OP_GET_TABUP: u8 = 4;
+pub(crate) const OP_CALL: u8 = 5;
+pub(crate) const OP_RETURN: u8 = 6;
+pub(crate) const OP_GET_TABLE: u8 = 7;
+pub(crate) const OP_SET_TABLE: u8 = 8;
+pub(crate) const OP_CONCAT: u8 = 9;
+pub(crate) const OP_MUL_IMM: u8 = 10;
+pub(crate) const OP_ADD_IMM: u8 = 11;
+pub(crate) const OP_MOVE: u8 = 12;
+pub(crate) const OP_LOAD_CONST: u8 = 13;
+pub(crate) const OP_LOAD_INT: u8 = 14;
+pub(crate) const OP_GET_FIELD: u8 = 15;
+pub(crate) const OP_GET_UPVAL: u8 = 16;
+pub(crate) const OP_SUB: u8 = 17;
+pub(crate) const OP_MUL: u8 = 18;
+pub(crate) const OP_LT: u8 = 19;
+pub(crate) const OP_LE: u8 = 20;
+pub(crate) const OP_NOT: u8 = 21;
+pub(crate) const OP_JUMP: u8 = 22;
+pub(crate) const OP_JUMP_IF_FALSE: u8 = 23;
+pub(crate) const OP_JUMP_IF_TRUE: u8 = 24;
+pub(crate) const OP_JUMP_IF_GT_IMM: u8 = 25;
+pub(crate) const OP_LOAD_NIL: u8 = 26;
+pub(crate) const OP_LOAD_BOOL: u8 = 27;
+pub(crate) const OP_FOR_LOOP: u8 = 28;
+pub(crate) const OP_TFOR_LOOP: u8 = 29;
+pub(crate) const OP_TAIL_CALL: u8 = 30;
+pub(crate) const OP_SLOW: u8 = 255;
+
+#[inline]
+fn pack_abc(op: u8, a: u16, b: u16, c: u16) -> u64 {
+    (op as u64) | ((a as u64) << 8) | ((b as u64) << 24) | ((c as u64) << 40)
+}
+
+#[inline]
+fn pack_abx(op: u8, a: u16, bx: u32) -> u64 {
+    (op as u64) | ((a as u64) << 8) | ((bx as u64) << 32)
+}
+
+#[inline]
+fn pack_abcx(op: u8, a: u16, b: u16, cx: u32) -> u64 {
+    if cx <= 0xFF_FFFF {
+        (op as u64) | ((a as u64) << 8) | ((b as u64) << 24) | ((cx as u64) << 40)
+    } else {
+        OP_SLOW as u64
+    }
+}
+
+#[inline]
+fn pack_ab_scx(op: u8, a: u16, b: u16, scx: i32) -> u64 {
+    if scx >= -8_388_608 && scx <= 8_388_607 {
+        (op as u64)
+            | ((a as u64) << 8)
+            | ((b as u64) << 24)
+            | ((((scx as u32) & 0xFF_FFFF) as u64) << 40)
+    } else {
+        OP_SLOW as u64
+    }
+}
+
+impl Proto {
+    /// Encodes `self.code` into compact 64-bit fast-path instructions (`self.fast_code`).
+    pub(crate) fn encode_fast_code(&mut self) {
+        let mut out = Vec::with_capacity(self.code.len());
+        for &op in self.code.iter() {
+            let inst = match op {
+                Op::Move { dst, src } => pack_abc(OP_MOVE, dst, src, 0),
+                Op::LoadConst { dst, idx } => pack_abx(OP_LOAD_CONST, dst, idx),
+                Op::LoadNil { dst, count } => pack_abc(OP_LOAD_NIL, dst, count, 0),
+                Op::LoadBool { dst, value } => pack_abc(OP_LOAD_BOOL, dst, value as u16, 0),
+                Op::LoadInt { dst, value } => pack_abx(OP_LOAD_INT, dst, value as u32),
+                Op::GetUpval { dst, idx } => pack_abc(OP_GET_UPVAL, dst, idx, 0),
+                Op::GetTabUp {
+                    dst,
+                    upval,
+                    key_const,
+                } => pack_abcx(OP_GET_TABUP, dst, upval, key_const),
+                Op::GetField {
+                    dst,
+                    table,
+                    key_const,
+                } => pack_abcx(OP_GET_FIELD, dst, table, key_const),
+                Op::GetTable { dst, table, key } => pack_abc(OP_GET_TABLE, dst, table, key),
+                Op::SetTable { table, key, val } => pack_abc(OP_SET_TABLE, table, key, val),
+                Op::Add { dst, lhs, rhs } => pack_abc(OP_ADD, dst, lhs, rhs),
+                Op::Sub { dst, lhs, rhs } => pack_abc(OP_SUB, dst, lhs, rhs),
+                Op::Mul { dst, lhs, rhs } => pack_abc(OP_MUL, dst, lhs, rhs),
+                Op::AddImm { dst, lhs, imm } => pack_ab_scx(OP_ADD_IMM, dst, lhs, imm),
+                Op::SubImm { dst, lhs, imm } => pack_ab_scx(OP_SUB_IMM, dst, lhs, imm),
+                Op::MulImm { dst, lhs, imm } => pack_ab_scx(OP_MUL_IMM, dst, lhs, imm),
+                Op::Lt { dst, lhs, rhs } => pack_abc(OP_LT, dst, lhs, rhs),
+                Op::Le { dst, lhs, rhs } => pack_abc(OP_LE, dst, lhs, rhs),
+                Op::Not { dst, src } => pack_abc(OP_NOT, dst, src, 0),
+                Op::Jump { target } => pack_abx(OP_JUMP, 0, target),
+                Op::JumpIfFalse { reg, target } => pack_abx(OP_JUMP_IF_FALSE, reg, target),
+                Op::JumpIfTrue { reg, target } => pack_abx(OP_JUMP_IF_TRUE, reg, target),
+                Op::JumpIfGeImm { lhs, imm, target } => {
+                    if imm >= (i16::MIN as i32) && imm <= (i16::MAX as i32) {
+                        pack_abcx(OP_JUMP_IF_GE_IMM, lhs, (imm as i16) as u16, target)
+                    } else {
+                        OP_SLOW as u64
+                    }
+                }
+                Op::JumpIfGtImm { lhs, imm, target } => {
+                    if imm >= (i16::MIN as i32) && imm <= (i16::MAX as i32) {
+                        pack_abcx(OP_JUMP_IF_GT_IMM, lhs, (imm as i16) as u16, target)
+                    } else {
+                        OP_SLOW as u64
+                    }
+                }
+                Op::Concat { dst, lhs, rhs } => pack_abc(OP_CONCAT, dst, lhs, rhs),
+                Op::ForLoop { base, body_target } => pack_abx(OP_FOR_LOOP, base, body_target),
+                Op::ForLoopStep1 { base, body_target } => {
+                    pack_abx(OP_FOR_LOOP_STEP1, base, body_target)
+                }
+                Op::TForLoop { base, body_target } => pack_abx(OP_TFOR_LOOP, base, body_target),
+                Op::Call { func, nargs, nrets } => pack_abc(OP_CALL, func, nargs, nrets),
+                Op::TailCall { func, nargs } => pack_abc(OP_TAIL_CALL, func, nargs, 0),
+                Op::Return { start, count } => pack_abc(OP_RETURN, start, count, 0),
+                _ => OP_SLOW as u64,
+            };
+            out.push(inst);
+        }
+        self.fast_code = out;
+    }
+}

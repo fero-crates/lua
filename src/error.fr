@@ -1,0 +1,122 @@
+//! Error types and stack trace formatting for the Lua 5.4 VM.
+
+use std::fmt;
+
+/// Result alias returned by all fallible Lua VM operations.
+pub type LuaResult<T> = Result<T, LuaError>;
+
+/// Structured error produced during Lua lexing, parsing, compilation, or runtime execution.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LuaError {
+    /// Lexical or syntactic error with chunk name, 1-based line number, and diagnostic message.
+    Syntax {
+        /// Chunk / source name (e.g. `"mod.lua"` or `"[string \"...\"]"`).
+        source: String,
+        /// 1-based line number where the syntax error occurred.
+        line: u32,
+        /// Human-readable error description.
+        message: String,
+    },
+    /// Runtime error raised by the VM or by Lua's `error()` function.
+    Runtime {
+        /// Error message (converted from the thrown Lua value).
+        message: String,
+        /// Optional formatted Lua call stack traceback.
+        traceback: String,
+    },
+    /// Sandbox instruction budget (`set_instruction_limit`) exceeded.
+    InstructionLimit {
+        /// Configured instruction limit.
+        limit: u64,
+    },
+    /// Sandbox heap memory budget (`set_memory_limit`) exceeded.
+    MemoryLimit {
+        /// Configured byte limit.
+        limit: usize,
+    },
+    /// Host API type mismatch when converting or inspecting Lua values.
+    TypeError {
+        /// Expected Lua type name.
+        expected: &'static str,
+        /// Actual Lua type name observed.
+        got: &'static str,
+    },
+    /// I/O error raised when reading or writing files.
+    Io(String),
+}
+
+impl LuaError {
+    /// Creates a [`LuaError::Syntax`] diagnostic.
+    pub fn syntax(source: &str, line: u32, message: String) -> LuaError {
+        LuaError::Syntax {
+            source: source.to_string(),
+            line,
+            message,
+        }
+    }
+
+    /// Creates a [`LuaError::Runtime`] without traceback.
+    pub fn runtime(message: String) -> LuaError {
+        LuaError::Runtime {
+            message,
+            traceback: String::new(),
+        }
+    }
+
+    /// Creates a [`LuaError::Runtime`] with an attached Lua stack traceback.
+    pub fn runtime_with_trace(message: String, traceback: String) -> LuaError {
+        LuaError::Runtime { message, traceback }
+    }
+
+    /// Creates a [`LuaError::TypeError`].
+    pub fn type_error(expected: &'static str, got: &'static str) -> LuaError {
+        LuaError::TypeError { expected, got }
+    }
+
+    /// Returns the primary message text of this error (useful for `pcall` / `xpcall` handlers).
+    pub fn message_text(&self) -> String {
+        match self {
+            LuaError::Syntax {
+                source,
+                line,
+                message,
+            } => format!("{}:{}: {}", source, line, message),
+            LuaError::Runtime { message, .. } => message.clone(),
+            LuaError::InstructionLimit { limit } => {
+                format!("instruction limit exceeded ({} steps)", limit)
+            }
+            LuaError::MemoryLimit { limit } => format!("memory limit exceeded ({} bytes)", limit),
+            LuaError::TypeError { expected, got } => format!("expected {}, got {}", expected, got),
+            LuaError::Io(m) => m.clone(),
+        }
+    }
+}
+
+impl fmt::Display for LuaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LuaError::Syntax {
+                source,
+                line,
+                message,
+            } => write!(f, "{}:{}: {}", source, line, message),
+            LuaError::Runtime { message, traceback } => {
+                if traceback.is_empty() {
+                    write!(f, "{}", message)
+                } else {
+                    write!(f, "{}\n{}", message, traceback)
+                }
+            }
+            LuaError::InstructionLimit { limit } => {
+                write!(f, "lua sandbox error: instruction limit ({}) exceeded", limit)
+            }
+            LuaError::MemoryLimit { limit } => {
+                write!(f, "lua sandbox error: memory limit ({} bytes) exceeded", limit)
+            }
+            LuaError::TypeError { expected, got } => {
+                write!(f, "lua type error: expected {}, got {}", expected, got)
+            }
+            LuaError::Io(m) => write!(f, "lua io error: {}", m),
+        }
+    }
+}

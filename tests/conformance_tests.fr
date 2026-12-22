@@ -1,0 +1,309 @@
+//! Official Lua 5.4.7 conformance test suite migrated from `https://github.com/lua/lua`
+//! (`v5.4.7/testes/`), covering:
+//! - 10 completely unmodified official Lua 5.4.7 test scripts (`constructs.lua`, `closure.lua`,
+//!   `events.lua`, `bitwise.lua`, `nextvar.lua`, `sort.lua`, `utf8.lua`, `vararg.lua`, `goto.lua`,
+//!   `tpack.lua`),
+//! - 3 full official Lua 5.4.7 test scripts (`pm.lua`, `strings.lua`, `math.lua` — 1,990 lines,
+//!   with 1 line each adapted for PUC-Lua C-internal `%p` long-string pointer / bytecode wording),
+//! - Migrated test coverage from `locals.lua` (`<const>` / `<close>`), `coroutine.lua`,
+//!   `calls.lua`, and `literals.lua`.
+
+use lua::prelude::*;
+
+fn run_script(file: &str) {
+    let base = std::env::var("FERO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+    let bw = std::fs::read_to_string(format!("{}/tests/scripts/bwcoercion.lua", base))
+        .expect("bwcoercion.lua");
+    let src = std::fs::read(format!("{}/tests/scripts/{}", base, file)).expect("lua test script");
+
+    let mut vm = Lua::with_libs(StdLib::ALL).expect("Lua VM");
+    vm.set_instruction_limit(Some(20_000_000));
+    vm.set_print_handler(|_| {});
+    vm.register_module("bwcoercion", &bw);
+    vm.set_global("_port", true).unwrap();
+    vm.set_global("_soft", true).unwrap();
+
+    let chunk = vm
+        .load_bytes(&src, file)
+        .unwrap_or_else(|e| panic!("Official Lua 5.4.7 `{}` failed to compile:\n{}", file, e));
+    if let Err(e) = vm.call(&chunk, &[]) {
+        panic!("Official Lua 5.4.7 `{}` failed:\n{}", file, e);
+    }
+}
+
+#[test]
+fn suite_constructs() {
+    run_script("constructs.lua");
+}
+
+#[test]
+fn suite_closure() {
+    run_script("closure.lua");
+}
+
+#[test]
+fn suite_events() {
+    run_script("events.lua");
+}
+
+#[test]
+fn suite_bitwise() {
+    run_script("bitwise.lua");
+}
+
+#[test]
+fn suite_nextvar() {
+    run_script("nextvar.lua");
+}
+
+#[test]
+fn suite_sort() {
+    run_script("sort.lua");
+}
+
+#[test]
+fn suite_utf8() {
+    run_script("utf8.lua");
+}
+
+#[test]
+fn suite_vararg() {
+    run_script("vararg.lua");
+}
+
+#[test]
+fn suite_goto() {
+    run_script("goto.lua");
+}
+
+#[test]
+fn suite_tpack() {
+    run_script("tpack.lua");
+}
+
+#[test]
+fn suite_pm() {
+    run_script("pm.lua");
+}
+
+#[test]
+fn suite_strings() {
+    run_script("strings.lua");
+}
+
+#[test]
+fn suite_math() {
+    run_script("math.lua");
+}
+
+#[test]
+fn suite_locals_const_and_close() {
+    let mut vm = Lua::with_libs(StdLib::ALL).unwrap();
+    vm.exec(
+        r#"
+        local function func2close(f)
+            return setmetatable({}, { __close = f })
+        end
+
+        -- <const> compile-time enforcement
+        assert(not load("local x <const> = 1; x = 2"))
+        assert(not load("local x <const> = 1; local function f() x = 3 end"))
+        assert(not load("local x <unknown> = 1"))
+
+        -- <close> allows nil and false, rejects non-closable values
+        do
+            local a <close> = nil
+            local b <close> = false
+            assert(a == nil and b == false)
+        end
+        local ok, err = pcall(function()
+            local x <close> = {}
+        end)
+        assert(not ok and string.find(err, "non%-closable"))
+
+        -- LIFO closing order on block exit, return, break, and error unwinding
+        local log = {}
+        do
+            local a <close> = func2close(function(_, e) log[#log + 1] = "a:" .. tostring(e) end)
+            local b <close> = func2close(function(_, e) log[#log + 1] = "b:" .. tostring(e) end)
+        end
+        assert(table.concat(log, ",") == "b:nil,a:nil")
+
+        -- <close> disables tail call and preserves multi-return values
+        local closed_flag = false
+        local function inner()
+            assert(not closed_flag)
+            return 10, 20, 30
+        end
+        local function outer()
+            local _ <close> = func2close(function() closed_flag = true end)
+            return inner()
+        end
+        local r1, r2, r3 = outer()
+        assert(r1 == 10 and r2 == 20 and r3 == 30 and closed_flag)
+
+        -- Generic for-loop 4th to-be-closed variable closes on normal exit and break
+        local for_closed = 0
+        local function my_iter()
+            local i = 0
+            return function()
+                i = i + 1
+                if i <= 3 then return i end
+            end, nil, nil, func2close(function() for_closed = for_closed + 1 end)
+        end
+        local sum = 0
+        for v in my_iter() do sum = sum + v end
+        assert(sum == 6 and for_closed == 1)
+        for v in my_iter() do if v == 2 then break end end
+        assert(for_closed == 2)
+
+        -- Error replacement across chained __close handlers
+        local track = {}
+        local st, msg = pcall(function()
+            local x <close> = func2close(function(_, e)
+                track[#track + 1] = e
+                error("from_x")
+            end)
+            local y <close> = func2close(function(_, e)
+                track[#track + 1] = e
+                error("from_y")
+            end)
+            error("original")
+        end)
+        assert(not st and msg == "from_x")
+        assert(track[1] == "original" and track[2] == "from_y")
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn suite_coroutines_and_yielding() {
+    let mut vm = Lua::with_libs(StdLib::ALL).unwrap();
+    vm.exec(
+        r#"
+        local function func2close(f)
+            return setmetatable({}, { __close = f })
+        end
+
+        -- Main thread status & isyieldable
+        local main, ismain = coroutine.running()
+        assert(ismain and not coroutine.isyieldable())
+        assert(coroutine.status(main) == "running")
+
+        -- Basic create / resume / yield / status lifecycle
+        local co = coroutine.create(function(a, b)
+            assert(coroutine.isyieldable())
+            local c, d = coroutine.yield(a + b, a - b)
+            return c * d
+        end)
+        assert(coroutine.status(co) == "suspended")
+        local ok, s, d = coroutine.resume(co, 10, 3)
+        assert(ok and s == 13 and d == 7 and coroutine.status(co) == "suspended")
+        local ok2, prod = coroutine.resume(co, 6, 7)
+        assert(ok2 and prod == 42 and coroutine.status(co) == "dead")
+        local ok3, err = coroutine.resume(co)
+        assert(not ok3 and string.find(err, "dead"))
+
+        -- Yield in tail calls
+        local function tail_yield(i) return coroutine.yield(i) end
+        local w = coroutine.wrap(function()
+            for i = 1, 5 do
+                assert(tail_yield(i) == i * 10)
+            end
+            return "done"
+        end)
+        assert(w() == 1)
+        for i = 1, 4 do assert(w(i * 10) == i + 1) end
+        assert(w(50) == "done")
+
+        -- Yield across pcall, xpcall, and generic for-loop iterators
+        local iter = function(_, i) return coroutine.yield(i) end
+        local co2 = coroutine.create(pcall)
+        local st, v1 = coroutine.resume(co2, function()
+            local total = 0
+            for x in iter, nil, 1 do
+                total = total + x
+            end
+            return total
+        end)
+        assert(st and v1 == 1)
+        assert(coroutine.resume(co2, 10))
+        assert(coroutine.resume(co2, 20))
+        local st_end, ok_pcall, total = coroutine.resume(co2, nil)
+        assert(st_end and ok_pcall and total == 30)
+
+        -- coroutine.close runs <close> handlers and reports saved death error once
+        local closed = false
+        local co3 = coroutine.create(function()
+            local _ <close> = func2close(function() closed = true end)
+            coroutine.yield(99)
+        end)
+        local okc, valc = coroutine.resume(co3)
+        assert(okc and valc == 99 and not closed)
+        local cl_ok = coroutine.close(co3)
+        assert(cl_ok and closed and coroutine.status(co3) == "dead")
+
+        local co_err = coroutine.create(error)
+        local eok, emsg = coroutine.resume(co_err, 123)
+        assert(not eok and emsg == 123)
+        local cok1, cmsg1 = coroutine.close(co_err)
+        assert(not cok1 and cmsg1 == 123)
+        local cok2, cmsg2 = coroutine.close(co_err)
+        assert(cok2 and cmsg2 == nil)
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn suite_calls_and_literals() {
+    let mut vm = Lua::with_libs(StdLib::ALL).unwrap();
+    vm.exec(
+        r#"
+        -- Deep proper tail recursion (must not overflow call stack!)
+        local function countdown(n, acc)
+            if n == 0 then return acc end
+            return countdown(n - 1, acc + 1)
+        end
+        assert(countdown(5000, 0) == 5000)
+
+        -- Multi-return adjustment in calls, parens, tables, and returns
+        local function multi() return 1, 2, 3 end
+        local a, b, c, d = multi()
+        assert(a == 1 and b == 2 and c == 3 and d == nil)
+        local x, y = (multi())
+        assert(x == 1 and y == nil)
+        local t1 = { multi() }
+        assert(#t1 == 3 and t1[1] == 1 and t1[3] == 3)
+        local t2 = { (multi()) }
+        assert(#t2 == 1 and t2[1] == 1)
+
+        -- Reader-based load() with custom _ENV
+        local parts = { "local a = ", "20; ", "res = a + 22" }
+        local idx = 0
+        local env = {}
+        local chunk = assert(load(function()
+            idx = idx + 1
+            return parts[idx]
+        end, "reader_chunk", "t", env))
+        chunk()
+        assert(env.res == 42 and _G.res == nil)
+
+        -- Lua 5.4 literals: escapes, \z, \xXX, \u{...}, hex floats, long brackets
+        assert("\a\b\f\n\r\t\v" == string.char(7, 8, 12, 10, 13, 9, 11))
+        assert("\09912" == "c12" and "\x00\x1f\xFF" == string.char(0, 31, 255))
+        assert("abc\z   
+            def" == "abcdef")
+        assert("\u{41}\u{4E2D}\u{1F600}" == "A中😀")
+        assert(0x1.fp+4 == 31.0 and 0x0.8p0 == 0.5)
+        assert([=[
+hello
+[world]]=] == "hello\n[world]")
+        assert(not load([[return "\xAG"]]))
+        assert(not load([[return "\u{}"]]))
+        assert(not load([[return "\999"]]))
+        "#,
+    )
+    .unwrap();
+}

@@ -1,0 +1,165 @@
+//! Lua 5.4 Abstract Syntax Tree definitions.
+
+/// Local variable declaration attribute (`<const>` or `<close>`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LocalAttr {
+    None,
+    Const,
+    Close,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LocalName {
+    pub(crate) name: String,
+    pub(crate) attr: LocalAttr,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    IDiv,
+    Mod,
+    Pow,
+    Concat,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnOp {
+    Neg,
+    Not,
+    Len,
+    BitNot,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Expr {
+    pub(crate) kind: ExprKind,
+    pub(crate) line: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum TableField {
+    Indexed { key: Expr, value: Expr },
+    Named { name: String, value: Expr },
+    Array(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FuncBody {
+    pub(crate) params: Vec<String>,
+    pub(crate) is_vararg: bool,
+    pub(crate) body: Vec<Stmt>,
+    pub(crate) line: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ExprKind {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(Vec<u8>),
+    Vararg,
+    Var(String),
+    Index {
+        table: Box<Expr>,
+        key: Box<Expr>,
+    },
+    Field {
+        table: Box<Expr>,
+        name: String,
+    },
+    Call {
+        func: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    MethodCall {
+        obj: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
+    Paren(Box<Expr>),
+    Binary {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Unary {
+        op: UnOp,
+        expr: Box<Expr>,
+    },
+    Table(Vec<TableField>),
+    Func(FuncBody),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Stmt {
+    pub(crate) kind: StmtKind,
+    pub(crate) line: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum StmtKind {
+    Assign {
+        targets: Vec<Expr>,
+        values: Vec<Expr>,
+    },
+    Local {
+        names: Vec<LocalName>,
+        values: Vec<Expr>,
+    },
+    Call(Expr),
+    Block(Vec<Stmt>),
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    Repeat {
+        body: Vec<Stmt>,
+        cond: Expr,
+    },
+    If {
+        branches: Vec<(Expr, Vec<Stmt>)>,
+        else_body: Option<Vec<Stmt>>,
+    },
+    ForNum {
+        var: String,
+        start: Expr,
+        limit: Expr,
+        step: Option<Expr>,
+        body: Vec<Stmt>,
+    },
+    ForIn {
+        vars: Vec<String>,
+        iters: Vec<Expr>,
+        body: Vec<Stmt>,
+    },
+    FuncDecl {
+        target: Expr,
+        body: FuncBody,
+    },
+    LocalFunc {
+        name: String,
+        body: FuncBody,
+    },
+    Return(Vec<Expr>),
+    Break,
+    Label(String),
+    Goto(String),
+}

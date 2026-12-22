@@ -1,0 +1,742 @@
+//! Lua 5.4 base library (`assert`, `error`, `pairs`, `ipairs`, `next`, `pcall`,
+//! `xpcall`, `tonumber`, `tostring`, `type`, `select`, `raw*`, `get/setmetatable`,
+//! `load`, `print`, `warn`, `collectgarbage`, `_VERSION`).
+
+use crate::{
+    error::LuaResult,
+    lexer::{TokenKind, parse_lua_numeral},
+    stdlib::{check_int, check_table, set_table_builtin, set_table_field},
+    value::{BuiltinId, GcValue},
+    vm::{NativeOutcome, Vm, VmError, VmResult},
+};
+
+pub(crate) fn install(vm: &mut Vm, enable_io_loaders: bool) -> LuaResult<()> {
+    let g = vm.globals;
+    let ver = vm.heap.alloc_str("Lua 5.4")?;
+    set_table_field(vm, g, "_VERSION", GcValue::Str(ver))?;
+
+    let fns = [
+        ("assert", BuiltinId::Assert),
+        ("collectgarbage", BuiltinId::CollectGarbage),
+        ("error", BuiltinId::Error),
+        ("getmetatable", BuiltinId::GetMetatable),
+        ("ipairs", BuiltinId::Ipairs),
+        ("load", BuiltinId::Load),
+        ("next", BuiltinId::Next),
+        ("pairs", BuiltinId::Pairs),
+        ("pcall", BuiltinId::Pcall),
+        ("print", BuiltinId::Print),
+        ("rawequal", BuiltinId::RawEqual),
+        ("rawget", BuiltinId::RawGet),
+        ("rawlen", BuiltinId::RawLen),
+        ("rawset", BuiltinId::RawSet),
+        ("select", BuiltinId::Select),
+        ("setmetatable", BuiltinId::SetMetatable),
+        ("tonumber", BuiltinId::ToNumber),
+        ("tostring", BuiltinId::ToString),
+        ("type", BuiltinId::Type),
+        ("warn", BuiltinId::Warn),
+        ("xpcall", BuiltinId::Xpcall),
+    ];
+    for (name, id) in fns {
+        set_table_builtin(vm, g, name, id)?;
+    }
+
+    // Cache canonical `next` and `ipairs` iterator function objects so `ipairs{} == ipairs{}`
+    let next_k = vm.heap.alloc_str("next")?;
+    if let GcValue::Func(fid) = vm.heap.get_table(g).raw_get(GcValue::Str(next_k)) {
+        vm.next_fn_id = Some(fid);
+    }
+    let aux_fid = vm.alloc_builtin(BuiltinId::IpairsAux)?;
+    vm.ipairs_aux_fn_id = Some(aux_fid);
+
+    if enable_io_loaders {
+        set_table_builtin(vm, g, "dofile", BuiltinId::Dofile)?;
+        set_table_builtin(vm, g, "loadfile", BuiltinId::LoadFile)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn call(
+    vm: &mut Vm,
+    id: BuiltinId,
+    _upvalues: &[GcValue],
+    args: &[GcValue],
+) -> VmResult<NativeOutcome> {
+    match id {
+        BuiltinId::Assert => {
+            let cond = args.first().copied().unwrap_or(GcValue::Nil);
+            if cond.is_truthy() {
+                return Ok(NativeOutcome::Return(args.to_vec()));
+            }
+            if args.len() >= 2 {
+                let err_val = args[1];
+                let msg = match err_val {
+                    GcValue::Str(sid) => {
+                        String::from_utf8_lossy(vm.heap.get_string(sid)).to_string()
+                    }
+                    _ => String::from_utf8_lossy(&vm.tostring_value(err_val)?).to_string(),
+                };
+                return Err(VmError {
+                    err: crate::error::LuaError::runtime(msg),
+                    lua_val: Some(err_val),
+                    uncatchable: false,
+                });
+            }
+            Err(VmError::runtime("assertion failed!".to_string()))
+        }
+        BuiltinId::Error => {
+            let err_val = args.first().copied().unwrap_or(GcValue::Nil);
+            let msg = match err_val {
+                GcValue::Nil => "nil".to_string(),
+                GcValue::Str(sid) => String::from_utf8_lossy(vm.heap.get_string(sid)).to_string(),
+                GcValue::Int(_) | GcValue::Float(_) => {
+                    String::from_utf8_lossy(&vm.primitive_to_bytes(err_val)).to_string()
+                }
+                _ => format!("(error object is a {} value)", err_val.type_name()),
+            };
+            Err(VmError {
+                err: crate::error::LuaError::runtime(msg),
+                lua_val: Some(err_val),
+                uncatchable: false,
+            })
+        }
+        BuiltinId::Type => {
+            let Some(&v) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'type' (value expected)".to_string(),
+                ));
+            };
+            let s = vm
+                .heap
+                .alloc_str(v.type_name())
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(s)]))
+        }
+        BuiltinId::ToString => {
+            let Some(&v) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'tostring' (value expected)".to_string(),
+                ));
+            };
+            let bytes = vm.tostring_value(v)?;
+            let sid = vm
+                .heap
+                .alloc_string(bytes)
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::ToNumber => {
+            let Some(&v) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'tonumber' (value expected)".to_string(),
+                ));
+            };
+            if args.len() < 2 || args[1].is_nil() {
+                let res = match v {
+                    GcValue::Int(_) | GcValue::Float(_) => v,
+                    GcValue::Str(sid) => {
+                        let bytes = vm.heap.get_string(sid);
+                        if let Ok(s) = std::str::from_utf8(bytes) {
+                            match parse_lua_numeral(s) {
+                                Some(TokenKind::Int(i)) => GcValue::Int(i),
+                                Some(TokenKind::Float(f)) => GcValue::Float(f),
+                                _ => GcValue::Nil,
+                            }
+                        } else {
+                            GcValue::Nil
+                        }
+                    }
+                    _ => GcValue::Nil,
+                };
+                return Ok(NativeOutcome::Return(vec![res]));
+            }
+            // With explicit base (2..=36)
+            let base = check_int(vm, args, 1, "tonumber")?;
+            if !(2..=36).contains(&base) {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'tonumber' (base out of range)".to_string(),
+                ));
+            }
+            let bytes = match v {
+                GcValue::Str(sid) => vm.heap.get_string(sid).to_vec(),
+                GcValue::Int(_) | GcValue::Float(_) => vm.primitive_to_bytes(v),
+                _ => {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #1 to 'tonumber' (string expected, got {})",
+                        v.type_name()
+                    ),
+                    ));
+                }
+            };
+            let res = parse_int_base(&bytes, base as u32).map_or(GcValue::Nil, GcValue::Int);
+            Ok(NativeOutcome::Return(vec![res]))
+        }
+        BuiltinId::Select => {
+            let Some(&first) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'select' (number expected, got no value)".to_string(),
+                ));
+            };
+            let rest = &args[1..];
+            if let GcValue::Str(sid) = first {
+                if vm.heap.get_string(sid) == b"#" {
+                    return Ok(NativeOutcome::Return(vec![GcValue::Int(rest.len() as i64)]));
+                }
+            }
+            let mut idx = check_int(vm, args, 0, "select")?;
+            let n = rest.len() as i64;
+            if idx < 0 {
+                idx = n + idx + 1;
+            }
+            if idx < 1 {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'select' (index out of range)".to_string(),
+                ));
+            }
+            let start = ((idx - 1) as usize).min(rest.len());
+            Ok(NativeOutcome::Return(rest[start..].to_vec()))
+        }
+        BuiltinId::Next => {
+            let tid = check_table(args, 0, "next")?;
+            let key = args.get(1).copied().unwrap_or(GcValue::Nil);
+            match vm.heap.get_table(tid).next(key) {
+                Ok(Some((k, v))) => Ok(NativeOutcome::Return(vec![k, v])),
+                Ok(None) => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+                Err(msg) => Err(VmError::runtime(msg.to_string())),
+            }
+        }
+        BuiltinId::Pairs => {
+            let Some(&target) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'pairs' (value expected)".to_string(),
+                ));
+            };
+            if let Some(mm) = vm.get_metamethod(target, "__pairs") {
+                let rets = vm.call_value(mm, &[target])?;
+                let mut out = vec![GcValue::Nil; 4];
+                for i in 0..4 {
+                    if i < rets.len() {
+                        out[i] = rets[i];
+                    }
+                }
+                return Ok(NativeOutcome::Return(out));
+            }
+            let next_fn = match vm.next_fn_id {
+                Some(fid) => fid,
+                None => {
+                    let fid = vm
+                        .alloc_builtin(BuiltinId::Next)
+                        .map_err(VmError::from_lua_error)?;
+                    vm.next_fn_id = Some(fid);
+                    fid
+                }
+            };
+            Ok(NativeOutcome::Return(
+                vec![
+                GcValue::Func(next_fn),
+                target,
+                GcValue::Nil,
+            ],
+            ))
+        }
+        BuiltinId::Ipairs => {
+            let Some(&target) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'ipairs' (value expected)".to_string(),
+                ));
+            };
+            let aux = match vm.ipairs_aux_fn_id {
+                Some(fid) => fid,
+                None => {
+                    let fid = vm
+                        .alloc_builtin(BuiltinId::IpairsAux)
+                        .map_err(VmError::from_lua_error)?;
+                    vm.ipairs_aux_fn_id = Some(fid);
+                    fid
+                }
+            };
+            Ok(NativeOutcome::Return(
+                vec![
+                GcValue::Func(aux),
+                target,
+                GcValue::Int(0),
+            ],
+            ))
+        }
+        BuiltinId::IpairsAux => {
+            let target = args.first().copied().unwrap_or(GcValue::Nil);
+            let i = check_int(vm, args, 1, "ipairs")?.wrapping_add(1);
+            let val = vm.get_index(target, GcValue::Int(i))?;
+            if val.is_nil() {
+                Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+            } else {
+                Ok(NativeOutcome::Return(vec![GcValue::Int(i), val]))
+            }
+        }
+        BuiltinId::RawEqual => {
+            if args.len() < 2 {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'rawequal' (value expected)".to_string(),
+                ));
+            }
+            Ok(NativeOutcome::Return(
+                vec![GcValue::Bool(
+                args[0].raw_eq(args[1]),
+            )],
+            ))
+        }
+        BuiltinId::RawGet => {
+            let tid = check_table(args, 0, "rawget")?;
+            let Some(&key) = args.get(1) else {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'rawget' (value expected)".to_string(),
+                ));
+            };
+            let val = vm.heap.get_table(tid).raw_get(key);
+            Ok(NativeOutcome::Return(vec![val]))
+        }
+        BuiltinId::RawSet => {
+            let tid = check_table(args, 0, "rawset")?;
+            if args.len() < 3 {
+                return Err(VmError::runtime(
+                    "bad argument #3 to 'rawset' (value expected)".to_string(),
+                ));
+            }
+            vm.heap
+                .get_table_mut(tid)
+                .raw_set(args[1], args[2])
+                .map_err(|m| VmError::runtime(m.to_string()))?;
+            vm.heap
+                .update_table_memory(tid)
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Table(tid)]))
+        }
+        BuiltinId::RawLen => {
+            let v = args.first().copied().unwrap_or(GcValue::Nil);
+            let len = match v {
+                GcValue::Str(sid) => vm.heap.get_string(sid).len() as i64,
+                GcValue::Table(tid) => vm.heap.get_table(tid).raw_len() as i64,
+                _ => {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #1 to 'rawlen' (table or string expected, got {})",
+                        v.type_name()
+                    ),
+                    ));
+                }
+            };
+            Ok(NativeOutcome::Return(vec![GcValue::Int(len)]))
+        }
+        BuiltinId::GetMetatable => {
+            let Some(&v) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'getmetatable' (value expected)".to_string(),
+                ));
+            };
+            let Some(mt) = vm.get_metatable(v) else {
+                return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+            };
+            let mm_key = vm
+                .heap
+                .alloc_str("__metatable")
+                .map_err(VmError::from_lua_error)?;
+            let protected = vm.heap.get_table(mt).raw_get(GcValue::Str(mm_key));
+            if !protected.is_nil() {
+                Ok(NativeOutcome::Return(vec![protected]))
+            } else {
+                Ok(NativeOutcome::Return(vec![GcValue::Table(mt)]))
+            }
+        }
+        BuiltinId::SetMetatable => {
+            let tid = check_table(args, 0, "setmetatable")?;
+            let Some(&mt_arg) = args.get(1) else {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'setmetatable' (nil or table expected)".to_string(),
+                ));
+            };
+            let new_mt = match mt_arg {
+                GcValue::Nil => None,
+                GcValue::Table(mid) => Some(mid),
+                other => {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #2 to 'setmetatable' (nil or table expected, got {})",
+                        other.type_name()
+                    ),
+                    ));
+                }
+            };
+            if vm
+                .get_metamethod(GcValue::Table(tid), "__metatable")
+                .is_some()
+            {
+                return Err(VmError::runtime(
+                    "cannot change a protected metatable".to_string(),
+                ));
+            }
+            vm.heap.get_table_mut(tid).metatable = new_mt;
+            Ok(NativeOutcome::Return(vec![GcValue::Table(tid)]))
+        }
+        BuiltinId::Print => {
+            let mut parts = Vec::with_capacity(args.len());
+            for &a in args {
+                let bytes = vm.tostring_value(a)?;
+                parts.push(String::from_utf8_lossy(&bytes).to_string());
+            }
+            let line = parts.join("\t");
+            if let Some(handler) = vm.print_handler.clone() {
+                (handler.borrow_mut())(&line);
+            } else {
+                println!("{}", line);
+            }
+            Ok(NativeOutcome::Return(Vec::new()))
+        }
+        BuiltinId::Warn => {
+            if args.is_empty() {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'warn' (string expected, got no value)".to_string(),
+                ));
+            }
+            let mut full = String::new();
+            for (i, &a) in args.iter().enumerate() {
+                let bytes = match a {
+                    GcValue::Str(sid) => vm.heap.get_string(sid).to_vec(),
+                    GcValue::Int(_) | GcValue::Float(_) => vm.primitive_to_bytes(a),
+                    _ => {
+                        return Err(VmError::runtime(
+                            format!(
+                            "bad argument #{} to 'warn' (string expected, got {})",
+                            i + 1,
+                            a.type_name()
+                        ),
+                        ));
+                    }
+                };
+                full.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            if args.len() == 1 && full.starts_with('@') {
+                if full == "@on" {
+                    vm.warn_enabled = true;
+                } else if full == "@off" {
+                    vm.warn_enabled = false;
+                }
+            } else if vm.warn_enabled {
+                eprintln!("Lua warning: {}", full);
+            }
+            Ok(NativeOutcome::Return(Vec::new()))
+        }
+        BuiltinId::CollectGarbage => {
+            let opt = match args.first().copied() {
+                None | Some(GcValue::Nil) => "collect".to_string(),
+                Some(GcValue::Str(sid)) => {
+                    String::from_utf8_lossy(vm.heap.get_string(sid)).to_string()
+                }
+                Some(other) => {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #1 to 'collectgarbage' (string expected, got {})",
+                        other.type_name()
+                    ),
+                    ));
+                }
+            };
+            match opt.as_str() {
+                "collect" => {
+                    vm.collect_garbage();
+                    Ok(NativeOutcome::Return(vec![GcValue::Int(0)]))
+                }
+                "stop" => {
+                    vm.heap.gc_paused = true;
+                    Ok(NativeOutcome::Return(vec![GcValue::Int(0)]))
+                }
+                "restart" => {
+                    vm.heap.gc_paused = false;
+                    Ok(NativeOutcome::Return(vec![GcValue::Int(0)]))
+                }
+                "count" => {
+                    let kb = (vm.heap.memory_bytes as f64) / 1024.0;
+                    Ok(NativeOutcome::Return(vec![GcValue::Float(kb)]))
+                }
+                "step" => {
+                    vm.collect_garbage();
+                    Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
+                }
+                "isrunning" => Ok(NativeOutcome::Return(
+                    vec![GcValue::Bool(
+                    !vm.heap.gc_paused,
+                )],
+                )),
+                "incremental" | "generational" => {
+                    let prev = vm
+                        .heap
+                        .alloc_str("incremental")
+                        .map_err(VmError::from_lua_error)?;
+                    Ok(NativeOutcome::Return(vec![GcValue::Str(prev)]))
+                }
+                _ => Err(VmError::runtime(
+                    format!(
+                    "bad argument #1 to 'collectgarbage' (invalid option '{}')",
+                    opt
+                ),
+                )),
+            }
+        }
+        BuiltinId::Load => {
+            let Some(&chunk_arg) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'load' (function or string expected)".to_string(),
+                ));
+            };
+            let source_bytes = match chunk_arg {
+                GcValue::Str(sid) => vm.heap.get_string(sid).to_vec(),
+                GcValue::Int(_) | GcValue::Float(_) => vm.primitive_to_bytes(chunk_arg),
+                GcValue::Func(_) => {
+                    let mut buf = Vec::new();
+                    loop {
+                        let rets = vm.call_value(chunk_arg, &[])?;
+                        let piece = rets.first().copied().unwrap_or(GcValue::Nil);
+                        if piece.is_nil() {
+                            break;
+                        }
+                        match piece {
+                            GcValue::Str(sid) => {
+                                let b = vm.heap.get_string(sid);
+                                if b.is_empty() {
+                                    break;
+                                }
+                                buf.extend_from_slice(b);
+                            }
+                            GcValue::Int(_) | GcValue::Float(_) => {
+                                buf.extend_from_slice(&vm.primitive_to_bytes(piece));
+                            }
+                            _ => {
+                                let msg = vm
+                                    .heap
+                                    .alloc_str("reader function must return a string")
+                                    .map_err(VmError::from_lua_error)?;
+                                return Ok(NativeOutcome::Return(
+                                    vec![
+                                    GcValue::Nil,
+                                    GcValue::Str(msg),
+                                ],
+                                ));
+                            }
+                        }
+                    }
+                    buf
+                }
+                other => {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #1 to 'load' (function expected, got {})",
+                        other.type_name()
+                    ),
+                    ));
+                }
+            };
+            let chunk_name = match args.get(1).copied() {
+                Some(GcValue::Str(sid)) => {
+                    String::from_utf8_lossy(vm.heap.get_string(sid)).to_string()
+                }
+                _ => "=(load)".to_string(),
+            };
+            let mode = match args.get(2).copied() {
+                Some(GcValue::Str(sid)) => {
+                    String::from_utf8_lossy(vm.heap.get_string(sid)).to_string()
+                }
+                _ => "bt".to_string(),
+            };
+            if !mode.contains('t') {
+                let msg = vm
+                    .heap
+                    .alloc_str("attempt to load a text chunk (mode is binary only)")
+                    .map_err(VmError::from_lua_error)?;
+                return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+            }
+            let env = args.get(3).copied();
+            match vm.load_chunk(&source_bytes, &chunk_name, env) {
+                Ok(fid) => Ok(NativeOutcome::Return(vec![GcValue::Func(fid)])),
+                Err(e) => {
+                    let msg = vm
+                        .heap
+                        .alloc_str(&e.message_text())
+                        .map_err(VmError::from_lua_error)?;
+                    Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+                }
+            }
+        }
+        BuiltinId::LoadFile => loadfile_impl(vm, args),
+        BuiltinId::Dofile => dofile_impl(vm, args),
+        // `pcall` / `xpcall` are intercepted directly in `vm.exec_call` when invoked from Lua;
+        // handle direct host/metamethod calls here too.
+        BuiltinId::Pcall => {
+            if args.is_empty() {
+                let msg = vm
+                    .heap
+                    .alloc_str("bad argument #1 to 'pcall' (value expected)")
+                    .map_err(VmError::from_lua_error)?;
+                return Ok(NativeOutcome::Return(
+                    vec![
+                    GcValue::Bool(false),
+                    GcValue::Str(msg),
+                ],
+                ));
+            }
+            match vm.call_value(args[0], &args[1..]) {
+                Ok(vals) => {
+                    let mut out = vec![GcValue::Bool(true)];
+                    out.extend(vals);
+                    Ok(NativeOutcome::Return(out))
+                }
+                Err(ve) => {
+                    if ve.uncatchable {
+                        return Err(ve);
+                    }
+                    let ev = vm.vm_error_to_gc(&ve)?;
+                    Ok(NativeOutcome::Return(vec![GcValue::Bool(false), ev]))
+                }
+            }
+        }
+        BuiltinId::Xpcall => {
+            if args.len() < 2 {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'xpcall' (value expected)".to_string(),
+                ));
+            }
+            match vm.call_value(args[0], &args[2..]) {
+                Ok(vals) => {
+                    let mut out = vec![GcValue::Bool(true)];
+                    out.extend(vals);
+                    Ok(NativeOutcome::Return(out))
+                }
+                Err(ve) => {
+                    if ve.uncatchable {
+                        return Err(ve);
+                    }
+                    let ev = vm.vm_error_to_gc(&ve)?;
+                    let handled = match vm.call_value(args[1], &[ev]) {
+                        Ok(mut r) => r.pop().unwrap_or(GcValue::Nil),
+                        Err(he) => {
+                            if he.uncatchable {
+                                return Err(he);
+                            }
+                            let m = vm
+                                .heap
+                                .alloc_str("error in error handling")
+                                .map_err(VmError::from_lua_error)?;
+                            GcValue::Str(m)
+                        }
+                    };
+                    Ok(NativeOutcome::Return(vec![GcValue::Bool(false), handled]))
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn parse_int_base(bytes: &[u8], base: u32) -> Option<i64> {
+    let s = std::str::from_utf8(bytes).ok()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let b = s.as_bytes();
+    let mut idx = 0usize;
+    let mut neg = false;
+    if b[idx] == b'-' {
+        neg = true;
+        idx += 1;
+    } else if b[idx] == b'+' {
+        idx += 1;
+    }
+    if idx >= b.len() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &ch in &b[idx..] {
+        let d = match ch {
+            b'0'..=b'9' => (ch - b'0') as u32,
+            b'a'..=b'z' => (ch - b'a' + 10) as u32,
+            b'A'..=b'Z' => (ch - b'A' + 10) as u32,
+            _ => return None,
+        };
+        if d >= base {
+            return None;
+        }
+        acc = acc.wrapping_mul(base as u64).wrapping_add(d as u64);
+    }
+    let signed = if neg {
+        (acc as i64).wrapping_neg()
+    } else {
+        acc as i64
+    };
+    Some(signed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn loadfile_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::Str(sid)) = args.first().copied() else {
+        let msg = vm
+            .heap
+            .alloc_str("loadfile requires a filename")
+            .map_err(VmError::from_lua_error)?;
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+    };
+    let path = String::from_utf8_lossy(vm.heap.get_string(sid)).to_string();
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = vm
+                .heap
+                .alloc_str(&format!("cannot open {}: {}", path, e))
+                .map_err(VmError::from_lua_error)?;
+            return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+        }
+    };
+    let env = args.get(2).copied();
+    match vm.load_chunk(&bytes, &format!("@{}", path), env) {
+        Ok(fid) => Ok(NativeOutcome::Return(vec![GcValue::Func(fid)])),
+        Err(e) => {
+            let msg = vm
+                .heap
+                .alloc_str(&e.message_text())
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn loadfile_impl(vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let msg = vm
+        .heap
+        .alloc_str("loadfile is not supported on wasm32")
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dofile_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::Str(sid)) = args.first().copied() else {
+        return Err(VmError::runtime("dofile requires a filename".to_string()));
+    };
+    let path = String::from_utf8_lossy(vm.heap.get_string(sid)).to_string();
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return Err(VmError::runtime(format!("cannot open {}: {}", path, e))),
+    };
+    let fid = vm
+        .load_chunk(&bytes, &format!("@{}", path), None)
+        .map_err(VmError::from_lua_error)?;
+    let vals = vm.call_value(GcValue::Func(fid), &[])?;
+    Ok(NativeOutcome::Return(vals))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn dofile_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Err(VmError::runtime(
+        "dofile is not supported on wasm32".to_string(),
+    ))
+}

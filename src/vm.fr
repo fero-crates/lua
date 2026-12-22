@@ -1,0 +1,3822 @@
+//! Lua 5.4 bytecode virtual machine, metamethod dispatch, stackful coroutines,
+//! `<close>` unwinding, garbage collection integration, and sandbox enforcement.
+
+use std::{cell::RefCell, collections::HashMap, fmt::Write as _, rc::Rc};
+
+use crate::{
+    CallContext, Value,
+    bytecode::{MULTRET, Op},
+    compiler::compile_chunk,
+    error::{LuaError, LuaResult},
+    lexer::{TokenKind, parse_lua_numeral},
+    parser::parse_chunk,
+    stdlib,
+    value::{
+        BuiltinId, CallFrame, FRAME_BOUNDARY, FRAME_PCALL, FRAME_VARARGS, GcHeap, GcSlot, GcValue,
+        LuaClosure, LuaFunc, LuaTable, LuaThread, TableKey, ThreadStatus, Upvalue, float_le_int,
+        float_lt_int, int_le_float, int_lt_float,
+    },
+};
+
+const MAX_TAG_LOOP: usize = 2000;
+const MAX_CALL_DEPTH: usize = 200;
+
+/// Host function callback stored inside the VM.
+pub(crate) type HostFn = Rc<RefCell<dyn FnMut(&mut CallContext<'_>) -> LuaResult<Vec<Value>>>>;
+
+/// Custom print output handler.
+pub(crate) type PrintHandler = Rc<RefCell<dyn FnMut(&str)>>;
+
+/// Custom virtual module loader callback for sandboxed `require`.
+pub(crate) type ModuleLoader = Rc<RefCell<dyn FnMut(&str) -> Option<String>>>;
+
+/// Type-level metatables for non-table / non-userdata Lua types.
+#[derive(Default)]
+pub(crate) struct TypeMetatables {
+    pub(crate) nil_mt: Option<usize>,
+    pub(crate) bool_mt: Option<usize>,
+    pub(crate) number_mt: Option<usize>,
+    pub(crate) string_mt: Option<usize>,
+    pub(crate) func_mt: Option<usize>,
+    pub(crate) thread_mt: Option<usize>,
+}
+
+/// Outcome of invoking a built-in or host function.
+pub(crate) enum NativeOutcome {
+    Return0,
+    Return1(GcValue),
+    Return2(GcValue, GcValue),
+    Return(Vec<GcValue>),
+    Yield(Vec<GcValue>),
+    /// Tail-invoke or protected call pushed directly onto the active thread's Lua call stack.
+    PushedFrame,
+}
+
+/// Internal error wrapper carrying the raw Lua error value (which may be a table, number, etc.)
+/// alongside a structured [`LuaError`].
+#[derive(Clone, Debug)]
+pub(crate) struct VmError {
+    pub(crate) err: LuaError,
+    pub(crate) lua_val: Option<GcValue>,
+    /// Uncatchable sandbox errors (instruction / memory limits) bypass `pcall`/`xpcall`.
+    pub(crate) uncatchable: bool,
+}
+
+impl VmError {
+    pub(crate) fn from_lua_error(err: LuaError) -> VmError {
+        let uncatchable = matches!(
+            err,
+            LuaError::InstructionLimit { .. } | LuaError::MemoryLimit { .. }
+        );
+        VmError {
+            err,
+            lua_val: None,
+            uncatchable,
+        }
+    }
+
+    pub(crate) fn runtime(msg: String) -> VmError {
+        VmError {
+            err: LuaError::runtime(msg),
+            lua_val: None,
+            uncatchable: false,
+        }
+    }
+}
+
+pub(crate) type VmResult<T> = Result<T, VmError>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ClockAnchor {
+    start: std::time::Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ClockAnchor {
+    pub(crate) fn now() -> ClockAnchor {
+        ClockAnchor {
+            start: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn elapsed_secs(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct ClockAnchor;
+
+#[cfg(target_arch = "wasm32")]
+impl ClockAnchor {
+    pub(crate) fn now() -> ClockAnchor {
+        ClockAnchor
+    }
+
+    pub(crate) fn elapsed_secs(&self) -> f64 {
+        0.0
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct FrameTarget {
+    pub(crate) ret_dst: usize,
+    pub(crate) expected_rets: u16,
+    pub(crate) is_boundary: bool,
+    pub(crate) pcall_handler: Option<GcValue>,
+}
+
+/// Core Lua 5.4 virtual machine state.
+pub(crate) struct Vm {
+    pub(crate) heap: GcHeap,
+    pub(crate) globals: usize,
+    pub(crate) registry: usize,
+    pub(crate) main_thread: usize,
+    pub(crate) current_thread: usize,
+    pub(crate) caller_threads: Vec<usize>,
+    pub(crate) type_mts: TypeMetatables,
+    pub(crate) host_fns: HashMap<usize, HostFn>,
+    pub(crate) next_host_fn_id: usize,
+    pub(crate) print_handler: Option<PrintHandler>,
+    pub(crate) warn_enabled: bool,
+    pub(crate) virtual_modules: HashMap<String, String>,
+    pub(crate) custom_loader: Option<ModuleLoader>,
+    pub(crate) instruction_limit: Option<u64>,
+    pub(crate) instruction_count: u64,
+    pub(crate) rng_state: [u64; 4],
+    pub(crate) enabled_libs: u32,
+    pub(crate) pending_host_yield: Option<Vec<GcValue>>,
+    pub(crate) file_mt: Option<usize>,
+    pub(crate) next_fn_id: Option<usize>,
+    pub(crate) ipairs_aux_fn_id: Option<usize>,
+    pub(crate) clock_anchor: ClockAnchor,
+    pub(crate) field_cache: [FieldCache; 64],
+}
+
+impl Vm {
+    pub(crate) fn new(enabled_libs: u32) -> LuaResult<Vm> {
+        let mut heap = GcHeap::new();
+        let globals = heap.alloc_table(0, 64)?;
+        let registry = heap.alloc_table(0, 16)?;
+        let main_thread = heap.alloc_thread(LuaThread::new_main())?;
+
+        // Set `_G = _G`
+        let g_key = heap.alloc_str("_G")?;
+        let _ = heap
+            .get_table_mut(globals)
+            .raw_set(GcValue::Str(g_key), GcValue::Table(globals));
+
+        let mut vm = Vm {
+            heap,
+            globals,
+            registry,
+            main_thread,
+            current_thread: main_thread,
+            caller_threads: Vec::new(),
+            type_mts: TypeMetatables::default(),
+            host_fns: HashMap::new(),
+            next_host_fn_id: 1,
+            print_handler: None,
+            warn_enabled: false,
+            virtual_modules: HashMap::new(),
+            custom_loader: None,
+            instruction_limit: None,
+            instruction_count: 0,
+            rng_state: [0, 0, 0, 0],
+            enabled_libs,
+            pending_host_yield: None,
+            file_mt: None,
+            next_fn_id: None,
+            ipairs_aux_fn_id: None,
+            clock_anchor: ClockAnchor::now(),
+            field_cache: [FieldCache {
+                tbl_id: u32::MAX,
+                sid: 0,
+                version: 0,
+                entry_idx: 0,
+            }; 64],
+        };
+        vm.seed_rng(0x5EED_CAFE_1234_5678, 0x9E37_79B9_7F4A_7C15);
+        stdlib::install_libs(&mut vm, enabled_libs)?;
+        Ok(vm)
+    }
+
+    pub(crate) fn seed_rng(&mut self, s1: u64, s2: u64) {
+        self.rng_state = [s1, 0xFF, s2, 0];
+        for _ in 0..16 {
+            let _ = self.next_rand_u64();
+        }
+    }
+
+    /// Lua 5.4 xoshiro256** PRNG.
+    pub(crate) fn next_rand_u64(&mut self) -> u64 {
+        let s = &mut self.rng_state;
+        let res = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        let t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = s[3].rotate_left(45);
+        res
+    }
+
+    pub(crate) fn register_host_fn(&mut self, func: HostFn) -> LuaResult<usize> {
+        let hid = self.next_host_fn_id;
+        self.next_host_fn_id += 1;
+        self.host_fns.insert(hid, func);
+        self.heap.alloc_func(LuaFunc::Host(hid))
+    }
+
+    pub(crate) fn alloc_builtin(&mut self, id: BuiltinId) -> LuaResult<usize> {
+        self.heap.alloc_func(LuaFunc::Builtin {
+            id,
+            upvalues: Vec::new(),
+        })
+    }
+
+    pub(crate) fn alloc_builtin_closure(
+        &mut self,
+        id: BuiltinId,
+        upvalues: Vec<GcValue>,
+    ) -> LuaResult<usize> {
+        self.heap.alloc_func(LuaFunc::Builtin { id, upvalues })
+    }
+
+    pub(crate) fn collect_garbage(&mut self) {
+        let mut roots = vec![
+            GcValue::Table(self.globals),
+            GcValue::Table(self.registry),
+            GcValue::Thread(self.main_thread),
+            GcValue::Thread(self.current_thread),
+        ];
+        for &tid in self.caller_threads.iter() {
+            roots.push(GcValue::Thread(tid));
+        }
+        if let Some(mt) = self.type_mts.nil_mt {
+            roots.push(GcValue::Table(mt));
+        }
+        if let Some(mt) = self.type_mts.bool_mt {
+            roots.push(GcValue::Table(mt));
+        }
+        if let Some(mt) = self.type_mts.number_mt {
+            roots.push(GcValue::Table(mt));
+        }
+        if let Some(mt) = self.type_mts.string_mt {
+            roots.push(GcValue::Table(mt));
+        }
+        if let Some(mt) = self.type_mts.func_mt {
+            roots.push(GcValue::Table(mt));
+        }
+        if let Some(mt) = self.type_mts.thread_mt {
+            roots.push(GcValue::Table(mt));
+        }
+        if let Some(mt) = self.file_mt {
+            roots.push(GcValue::Table(mt));
+        }
+        if let Some(fid) = self.next_fn_id {
+            roots.push(GcValue::Func(fid));
+        }
+        if let Some(fid) = self.ipairs_aux_fn_id {
+            roots.push(GcValue::Func(fid));
+        }
+        if let Some(ref vals) = self.pending_host_yield {
+            for &v in vals.iter() {
+                roots.push(v);
+            }
+        }
+        let dead_hosts = self.heap.collect_garbage(&roots);
+        for hid in dead_hosts {
+            self.host_fns.remove(&hid);
+        }
+        // Invalidate inline field cache after GC in case table slots were swept and reused.
+        for ce in self.field_cache.iter_mut() {
+            ce.tbl_id = u32::MAX;
+        }
+    }
+
+    pub(crate) fn maybe_gc(&mut self) {
+        if self.heap.should_collect() {
+            self.collect_garbage();
+        }
+    }
+
+    /// Compiles a Lua chunk and wraps it as a callable closure with `_ENV` bound to `env`.
+    pub(crate) fn load_chunk(
+        &mut self,
+        source: &[u8],
+        name: &str,
+        env: Option<GcValue>,
+    ) -> LuaResult<usize> {
+        let ast = parse_chunk(source, name)?;
+        let mut proto = compile_chunk(&ast, name)?;
+        self.heap.materialize_proto(&mut proto)?;
+        let env_val = env.unwrap_or(GcValue::Table(self.globals));
+        let uv_id = self.heap.alloc_upvalue(Upvalue::Closed(env_val))?;
+        let closure = LuaClosure {
+            proto: Rc::new(proto),
+            upvalues: Rc::new(vec![uv_id]),
+        };
+        self.heap.alloc_func(LuaFunc::Closure(closure))
+    }
+
+    /// Top-level entry: resets instruction counter and invokes a Lua value with arguments.
+    pub(crate) fn call_top_level(
+        &mut self,
+        func: GcValue,
+        args: &[GcValue],
+    ) -> LuaResult<Vec<GcValue>> {
+        self.instruction_count = 0;
+        self.call_value(func, args)
+            .map_err(|ve| self.attach_traceback(ve))
+    }
+
+    pub(crate) fn attach_traceback(&self, ve: VmError) -> LuaError {
+        match ve.err {
+            LuaError::Runtime { message, traceback } => {
+                if traceback.is_empty() {
+                    let tb = self.format_traceback(self.current_thread, 0);
+                    LuaError::runtime_with_trace(message, tb)
+                } else {
+                    LuaError::Runtime { message, traceback }
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn format_traceback(&self, thread_id: usize, skip_levels: usize) -> String {
+        let mut out = String::from("stack traceback:");
+        let thread = self.heap.get_thread(thread_id);
+        let frames = thread.active_frames();
+        let total = frames.len();
+        if skip_levels >= total {
+            return out;
+        }
+        let end = total - skip_levels;
+        for fr in frames[..end].iter().rev() {
+            let proto = &self.heap.get_closure(fr.func_id as usize).proto;
+            let pc = fr.pc as usize;
+            let line = if pc > 0 && pc - 1 < proto.lines.len() {
+                proto.lines[pc - 1]
+            } else {
+                proto.line_defined
+            };
+            let _ = write!(
+                out,
+                "\n\t{}:{}: in function '{}'",
+                proto.source, line, proto.name
+            );
+        }
+        out
+    }
+
+    /// Invokes any callable Lua value (closure, builtin, host fn, or `__call` metamethod)
+    /// synchronously from the host or internal VM helpers (metamethods, table.sort, gsub).
+    pub(crate) fn call_value(&mut self, func: GcValue, args: &[GcValue]) -> VmResult<Vec<GcValue>> {
+        let mut callee = func;
+        let mut actual_args = args.to_vec();
+
+        // Follow `__call` metamethod chain if not a function
+        let mut depth = 0usize;
+        while !matches!(callee, GcValue::Func(_)) {
+            depth += 1;
+            if depth > MAX_TAG_LOOP {
+                return Err(VmError::runtime(
+                    "chain of '__call' metamethods too long".to_string(),
+                ));
+            }
+            let Some(mm) = self.get_metamethod(callee, "__call") else {
+                return Err(VmError::runtime(
+                    format!(
+                    "attempt to call a {} value",
+                    callee.type_name()
+                ),
+                ));
+            };
+            actual_args.insert(0, callee);
+            callee = mm;
+        }
+
+        let GcValue::Func(func_id) = callee else {
+            unreachable!();
+        };
+
+        let kind_tag = match self.heap.get_func(func_id) {
+            LuaFunc::Closure(_) => 0u8,
+            LuaFunc::Builtin { .. } => 1u8,
+            LuaFunc::Host(_) => 2u8,
+        };
+
+        if kind_tag == 1 {
+            let (bid, upvals) = match self.heap.get_func(func_id) {
+                LuaFunc::Builtin { id, upvalues } => (*id, upvalues.clone()),
+                _ => unreachable!(),
+            };
+            match stdlib::dispatch_builtin(self, bid, &upvals, &actual_args)? {
+                NativeOutcome::Return0 => return Ok(Vec::new()),
+                NativeOutcome::Return1(v) => return Ok(vec![v]),
+                NativeOutcome::Return2(v0, v1) => return Ok(vec![v0, v1]),
+                NativeOutcome::Return(vals) => return Ok(vals),
+                NativeOutcome::Yield(_) => {
+                    return Err(VmError::runtime(
+                        "attempt to yield across a C-call boundary".to_string(),
+                    ));
+                }
+                NativeOutcome::PushedFrame => {
+                    return self.run_until_frame_depth(self.current_frame_depth() - 1);
+                }
+            }
+        }
+
+        if kind_tag == 2 {
+            let hid = match self.heap.get_func(func_id) {
+                LuaFunc::Host(h) => *h,
+                _ => unreachable!(),
+            };
+            match self.invoke_host_fn(hid, &actual_args)? {
+                NativeOutcome::Return0 => return Ok(Vec::new()),
+                NativeOutcome::Return1(v) => return Ok(vec![v]),
+                NativeOutcome::Return2(v0, v1) => return Ok(vec![v0, v1]),
+                NativeOutcome::Return(vals) => return Ok(vals),
+                NativeOutcome::Yield(_) => {
+                    return Err(VmError::runtime(
+                        "attempt to yield across a host boundary".to_string(),
+                    ));
+                }
+                NativeOutcome::PushedFrame => unreachable!(),
+            }
+        }
+
+        // Lua closure: push a boundary frame on current thread and run until it returns
+        let target_depth = self.current_frame_depth();
+        let ret_dst = self.heap.get_thread(self.current_thread).top;
+        self.push_closure_frame(
+            self.current_thread,
+            func_id,
+            &actual_args,
+            FrameTarget {
+                ret_dst,
+                expected_rets: MULTRET,
+                is_boundary: true,
+                pcall_handler: None,
+            },
+        )?;
+        self.run_until_frame_depth(target_depth)
+    }
+
+    fn current_frame_depth(&self) -> usize {
+        self.heap.get_thread(self.current_thread).frame_len
+    }
+
+    fn invoke_host_fn(&mut self, hid: usize, args: &[GcValue]) -> VmResult<NativeOutcome> {
+        let Some(cb) = self.host_fns.get(&hid).cloned() else {
+            return Err(VmError::runtime("dead host function".to_string()));
+        };
+        let host_args: Vec<Value> = args.iter().map(|&v| self.gc_to_value(v)).collect();
+        self.pending_host_yield = None;
+        let res = {
+            let mut ctx = CallContext::new(self, host_args);
+            let mut borrowed = cb.borrow_mut();
+            (borrowed)(&mut ctx)
+        };
+        if let Some(yield_vals) = self.pending_host_yield.take() {
+            return Ok(NativeOutcome::Yield(yield_vals));
+        }
+        match res {
+            Ok(vals) => {
+                let mut out = Vec::with_capacity(vals.len());
+                for v in vals {
+                    let gv = self.value_to_gc(&v).map_err(VmError::from_lua_error)?;
+                    out.push(gv);
+                }
+                Ok(NativeOutcome::Return(out))
+            }
+            Err(e) => Err(VmError::from_lua_error(e)),
+        }
+    }
+
+    pub(crate) fn push_closure_frame(
+        &mut self,
+        thread_id: usize,
+        func_id: usize,
+        args: &[GcValue],
+        target: FrameTarget,
+    ) -> VmResult<()> {
+        let (num_params, max_stack, is_vararg) = {
+            let p = &self.heap.get_closure(func_id).proto;
+            (p.num_params as usize, p.max_stack as usize, p.is_vararg)
+        };
+        let top_max = {
+            let th = self.heap.get_thread(thread_id);
+            if th.frame_len == 0 {
+                0
+            } else {
+                let top_frame = th.top_frame();
+                ((top_frame.base as usize) + (top_frame.max_stack as usize))
+                    .max(target.ret_dst)
+                    .max(th.top)
+            }
+        };
+
+        let thread = self.heap.get_thread_mut(thread_id);
+        if thread.frame_len >= MAX_CALL_DEPTH {
+            return Err(VmError::runtime("stack overflow".to_string()));
+        }
+
+        let base = top_max;
+        let needed = base + max_stack.max(num_params) + 8;
+        thread.ensure_stack(needed);
+
+        for i in 0..num_params {
+            thread.stack[base + i] = if i < args.len() {
+                args[i]
+            } else {
+                GcValue::Nil
+            };
+        }
+        let mut flags = 0u8;
+        if target.is_boundary {
+            flags |= FRAME_BOUNDARY;
+        }
+        let vararg_len = if is_vararg && args.len() > num_params {
+            flags |= FRAME_VARARGS;
+            thread.vararg_pool.extend_from_slice(&args[num_params..]);
+            (args.len() - num_params) as u32
+        } else {
+            0
+        };
+        if let Some(h) = target.pcall_handler {
+            flags |= FRAME_PCALL;
+            let frame_idx = thread.frame_len;
+            thread.pcall_handlers.push((frame_idx, h));
+        }
+        thread.top = base + max_stack;
+
+        thread.push_frame(CallFrame {
+            func_id: func_id as u32,
+            base: base as u32,
+            pc: 0,
+            ret_dst: target.ret_dst as u32,
+            vararg_len,
+            max_stack: max_stack as u16,
+            expected_rets: target.expected_rets,
+            flags,
+        });
+        Ok(())
+    }
+
+    /// Resumes a coroutine (`thread_id`) with `resume_args`.
+    /// Returns `Ok((true, values))` if coroutine yielded or finished cleanly,
+    /// or `Ok((false, vec![err_val]))` if coroutine terminated with an error,
+    /// or `Err` only for uncatchable sandbox errors (instruction/memory limit).
+    pub(crate) fn resume_coroutine(
+        &mut self,
+        thread_id: usize,
+        resume_args: &[GcValue],
+    ) -> VmResult<(bool, Vec<GcValue>)> {
+        let status = self.heap.get_thread(thread_id).status;
+        if status != ThreadStatus::Suspended {
+            let msg = match status {
+                ThreadStatus::Dead => "cannot resume dead coroutine",
+                ThreadStatus::Running | ThreadStatus::Normal => {
+                    "cannot resume non-suspended coroutine"
+                }
+                ThreadStatus::Suspended => unreachable!(),
+            };
+            let s = self.heap.alloc_str(msg).map_err(VmError::from_lua_error)?;
+            return Ok((false, vec![GcValue::Str(s)]));
+        }
+
+        let prev_thread = self.current_thread;
+        self.heap.get_thread_mut(prev_thread).status = ThreadStatus::Normal;
+        self.caller_threads.push(prev_thread);
+        self.current_thread = thread_id;
+        self.heap.get_thread_mut(thread_id).status = ThreadStatus::Running;
+
+        let started = self.heap.get_thread(thread_id).started;
+        let run_res: VmResult<Option<Vec<GcValue>>> = if !started {
+            self.heap.get_thread_mut(thread_id).started = true;
+            let entry_func = self
+                .heap
+                .get_thread(thread_id)
+                .entry_func
+                .expect("entry_func");
+            let entry_kind = match self.heap.get_func(entry_func) {
+                LuaFunc::Closure(_) => 0u8,
+                LuaFunc::Builtin { id, .. } if *id == BuiltinId::Pcall => 1u8,
+                LuaFunc::Builtin { id, .. } if *id == BuiltinId::Xpcall => 2u8,
+                _ => 3u8,
+            };
+            if entry_kind == 0 {
+                match self.push_closure_frame(
+                    thread_id,
+                    entry_func,
+                    resume_args,
+                    FrameTarget {
+                        ret_dst: 0,
+                        expected_rets: MULTRET,
+                        is_boundary: false,
+                        pcall_handler: None,
+                    },
+                ) {
+                    Ok(()) => self.run_coroutine_loop(),
+                    Err(e) => Err(e),
+                }
+            } else if entry_kind == 1
+                && matches!(resume_args.first(), Some(GcValue::Func(fid)) if matches!(self.heap.get_func(*fid), LuaFunc::Closure(_)))
+            {
+                let GcValue::Func(fid) = resume_args[0] else {
+                    unreachable!();
+                };
+                match self.push_closure_frame(
+                    thread_id,
+                    fid,
+                    &resume_args[1..],
+                    FrameTarget {
+                        ret_dst: 0,
+                        expected_rets: MULTRET,
+                        is_boundary: false,
+                        pcall_handler: Some(GcValue::Bool(true)),
+                    },
+                ) {
+                    Ok(()) => self.run_coroutine_loop(),
+                    Err(e) => Err(e),
+                }
+            } else if entry_kind == 2
+                && resume_args.len() >= 2
+                && matches!(resume_args.first(), Some(GcValue::Func(fid)) if matches!(self.heap.get_func(*fid), LuaFunc::Closure(_)))
+            {
+                let GcValue::Func(fid) = resume_args[0] else {
+                    unreachable!();
+                };
+                match self.push_closure_frame(
+                    thread_id,
+                    fid,
+                    &resume_args[2..],
+                    FrameTarget {
+                        ret_dst: 0,
+                        expected_rets: MULTRET,
+                        is_boundary: false,
+                        pcall_handler: Some(resume_args[1]),
+                    },
+                ) {
+                    Ok(()) => self.run_coroutine_loop(),
+                    Err(e) => Err(e),
+                }
+            } else {
+                // Builtin or host function as coroutine entry
+                match self.call_value(GcValue::Func(entry_func), resume_args) {
+                    Ok(vals) => Ok(Some(vals)),
+                    Err(e) => Err(e),
+                }
+            }
+        } else {
+            // Deliver resume arguments to the suspended yield site
+            let (ret_dst, expected_rets, no_frames) = {
+                let th = self.heap.get_thread_mut(thread_id);
+                th.yielded = false;
+                (th.yield_ret_dst, th.yield_expected_rets, th.frame_len == 0)
+            };
+            if no_frames {
+                Ok(Some(resume_args.to_vec()))
+            } else {
+                self.write_results(thread_id, ret_dst, expected_rets, resume_args);
+                self.run_coroutine_loop()
+            }
+        };
+
+        // Restore caller thread
+        self.caller_threads.pop();
+        self.current_thread = prev_thread;
+        self.heap.get_thread_mut(prev_thread).status = ThreadStatus::Running;
+
+        match run_res {
+            Ok(Some(finished_vals)) => {
+                // Coroutine returned normally
+                self.close_all_in_thread(thread_id, None)?;
+                self.heap.get_thread_mut(thread_id).status = ThreadStatus::Dead;
+                Ok((true, finished_vals))
+            }
+            Ok(None) => {
+                // Coroutine yielded
+                let th = self.heap.get_thread_mut(thread_id);
+                th.status = ThreadStatus::Suspended;
+                let vals = std::mem::take(&mut th.yield_values);
+                Ok((true, vals))
+            }
+            Err(ve) => {
+                if ve.uncatchable {
+                    self.heap.get_thread_mut(thread_id).status = ThreadStatus::Dead;
+                    return Err(ve);
+                }
+                let err_val = self.vm_error_to_gc(&ve)?;
+                let _ = self.close_all_in_thread(thread_id, Some(err_val));
+                let th = self.heap.get_thread_mut(thread_id);
+                th.status = ThreadStatus::Dead;
+                th.close_error = Some(err_val);
+                Ok((false, vec![err_val]))
+            }
+        }
+    }
+
+    /// Closes a suspended or dead coroutine (`coroutine.close`).
+    pub(crate) fn close_coroutine(
+        &mut self,
+        thread_id: usize,
+    ) -> VmResult<(bool, Option<GcValue>)> {
+        let status = self.heap.get_thread(thread_id).status;
+        match status {
+            ThreadStatus::Running => {
+                return Err(VmError::runtime(
+                    "cannot close a running coroutine".to_string(),
+                ));
+            }
+            ThreadStatus::Normal => {
+                return Err(VmError::runtime(
+                    "cannot close a normal coroutine".to_string(),
+                ));
+            }
+            ThreadStatus::Dead => {
+                let err = self.heap.get_thread_mut(thread_id).close_error.take();
+                if let Some(ev) = err {
+                    return Ok((false, Some(ev)));
+                }
+                return Ok((true, None));
+            }
+            ThreadStatus::Suspended => {}
+        }
+        let prev = self.current_thread;
+        self.heap.get_thread_mut(prev).status = ThreadStatus::Normal;
+        self.current_thread = thread_id;
+        self.heap.get_thread_mut(thread_id).status = ThreadStatus::Running;
+        let close_res = self.close_all_in_thread(thread_id, None);
+        self.current_thread = prev;
+        self.heap.get_thread_mut(prev).status = ThreadStatus::Running;
+        let th = self.heap.get_thread_mut(thread_id);
+        th.frame_len = 0;
+        th.vararg_pool.clear();
+        th.pcall_handlers.clear();
+        th.stack.clear();
+        th.top = 0;
+        th.status = ThreadStatus::Dead;
+        th.close_error = None;
+        match close_res {
+            Ok(()) => Ok((true, None)),
+            Err(ve) => {
+                if ve.uncatchable {
+                    return Err(ve);
+                }
+                let ev = self.vm_error_to_gc(&ve)?;
+                Ok((false, Some(ev)))
+            }
+        }
+    }
+
+    fn close_all_in_thread(&mut self, thread_id: usize, err_obj: Option<GcValue>) -> VmResult<()> {
+        self.close_upvalues_and_tbc(thread_id, 0, err_obj)
+    }
+
+    /// Runs `current_thread` until its frame stack drops to `target_depth` (normal return).
+    fn run_until_frame_depth(&mut self, target_depth: usize) -> VmResult<Vec<GcValue>> {
+        loop {
+            match self.step_loop(target_depth) {
+                Ok(LoopStop::Returned(vals)) => return Ok(vals),
+                Ok(LoopStop::Yielded) => {
+                    return Err(VmError::runtime(
+                        "attempt to yield from outside a coroutine".to_string(),
+                    ));
+                }
+                Err(mut ve) => match self.try_unwind_pcall(target_depth, &ve)? {
+                    PcallUnwind::Continue => {}
+                    PcallUnwind::Returned(vals) => return Ok(vals),
+                    PcallUnwind::Uncaught => {
+                        ve.err = self.attach_traceback(ve.clone());
+                        self.unwind_frames_to(self.current_thread, target_depth, &ve)?;
+                        return Err(ve);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Runs `current_thread` (a coroutine) until it either returns (`Ok(Some(vals))`) or yields
+    /// (`Ok(None)`).
+    fn run_coroutine_loop(&mut self) -> VmResult<Option<Vec<GcValue>>> {
+        loop {
+            match self.step_loop(0) {
+                Ok(LoopStop::Returned(vals)) => return Ok(Some(vals)),
+                Ok(LoopStop::Yielded) => return Ok(None),
+                Err(ve) => match self.try_unwind_pcall(0, &ve)? {
+                    PcallUnwind::Continue => {}
+                    PcallUnwind::Returned(vals) => return Ok(Some(vals)),
+                    PcallUnwind::Uncaught => {
+                        self.unwind_frames_to(self.current_thread, 0, &ve)?;
+                        return Err(ve);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Attempts to unwind `current_thread` to the nearest enclosing `pcall`/`xpcall` frame above
+    /// `min_depth`.
+    fn try_unwind_pcall(&mut self, min_depth: usize, ve: &VmError) -> VmResult<PcallUnwind> {
+        if ve.uncatchable {
+            return Ok(PcallUnwind::Uncaught);
+        }
+        let tid = self.current_thread;
+        let frames_len = self.heap.get_thread(tid).frame_len;
+        let mut pcall_idx: Option<usize> = None;
+        for i in (min_depth..frames_len).rev() {
+            let fr = &self.heap.get_thread(tid).frames[i];
+            if fr.has_pcall() {
+                pcall_idx = Some(i);
+                break;
+            }
+            if fr.is_boundary() {
+                break;
+            }
+        }
+        let Some(idx) = pcall_idx else {
+            return Ok(PcallUnwind::Uncaught);
+        };
+
+        let mut err_val = self.vm_error_to_gc(ve)?;
+        // Close upvalues and TBC slots for all unwound frames down to `idx`
+        let base_of_pcall = self.heap.get_thread(tid).frames[idx].base as usize;
+        if let Err(close_ve) = self.close_upvalues_and_tbc(tid, base_of_pcall, Some(err_val)) {
+            if close_ve.uncatchable {
+                return Err(close_ve);
+            }
+            err_val = self.vm_error_to_gc(&close_ve)?;
+        }
+
+        let (pcall_frame, pcall_handler) = {
+            let th = self.heap.get_thread_mut(tid);
+            th.truncate_frames(idx + 1);
+            th.pop_frame_with_pcall()
+        };
+
+        let final_err = match pcall_handler {
+            Some(GcValue::Bool(true)) => err_val, // plain `pcall`
+            Some(handler) => {
+                // `xpcall` message handler
+                match self.call_value(handler, &[err_val]) {
+                    Ok(mut rets) => rets.pop().unwrap_or(GcValue::Nil),
+                    Err(he) => {
+                        if he.uncatchable {
+                            return Err(he);
+                        }
+                        let msg = self
+                            .heap
+                            .alloc_str("error in error handling")
+                            .map_err(VmError::from_lua_error)?;
+                        GcValue::Str(msg)
+                    }
+                }
+            }
+            None => err_val,
+        };
+
+        let res_vals = vec![GcValue::Bool(false), final_err];
+        if self.heap.get_thread(tid).frame_len <= min_depth {
+            return Ok(PcallUnwind::Returned(res_vals));
+        }
+        self.write_results(
+            tid,
+            pcall_frame.ret_dst as usize,
+            pcall_frame.expected_rets,
+            &res_vals,
+        );
+        Ok(PcallUnwind::Continue)
+    }
+
+    fn unwind_frames_to(&mut self, tid: usize, target_depth: usize, ve: &VmError) -> VmResult<()> {
+        if ve.uncatchable {
+            self.heap.get_thread_mut(tid).truncate_frames(target_depth);
+            return Ok(());
+        }
+        let err_val = self.vm_error_to_gc(ve)?;
+        let frames_len = self.heap.get_thread(tid).frame_len;
+        if frames_len > target_depth {
+            let unwind_base = self.heap.get_thread(tid).frames[target_depth].base as usize;
+            let _ = self.close_upvalues_and_tbc(tid, unwind_base, Some(err_val));
+            self.heap.get_thread_mut(tid).truncate_frames(target_depth);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vm_error_to_gc(&mut self, ve: &VmError) -> VmResult<GcValue> {
+        if let Some(v) = ve.lua_val {
+            return Ok(v);
+        }
+        let sid = self
+            .heap
+            .alloc_str(&ve.err.message_text())
+            .map_err(VmError::from_lua_error)?;
+        Ok(GcValue::Str(sid))
+    }
+
+    fn write_results(&mut self, tid: usize, dst: usize, expected_rets: u16, vals: &[GcValue]) {
+        let th = self.heap.get_thread_mut(tid);
+        if expected_rets == MULTRET {
+            th.ensure_stack(dst + vals.len() + 1);
+            let stack = th.stack.as_mut_slice();
+            for (i, &v) in vals.iter().enumerate() {
+                stack[dst + i] = v;
+            }
+            th.top = dst + vals.len();
+        } else {
+            let want = expected_rets as usize;
+            th.ensure_stack(dst + want + 1);
+            let stack = th.stack.as_mut_slice();
+            let copy_n = vals.len().min(want);
+            stack[dst..dst + copy_n].copy_from_slice(&vals[..copy_n]);
+            for i in copy_n..want {
+                stack[dst + i] = GcValue::Nil;
+            }
+        }
+    }
+
+    fn step_loop(&mut self, target_depth: usize) -> VmResult<LoopStop> {
+        let limit = self.instruction_limit.unwrap_or(u64::MAX);
+        let mut gc_countdown: u32 = 4099;
+        let tid = self.current_thread;
+
+        loop {
+            if self.heap.get_thread(tid).frame_len <= target_depth {
+                return Ok(LoopStop::Returned(Vec::new()));
+            }
+
+            let remaining = limit.saturating_sub(self.instruction_count);
+            let budget: u32 = if remaining < (gc_countdown as u64) {
+                remaining as u32
+            } else {
+                gc_countdown
+            };
+
+            let (ran, slow_pc) = {
+                let heap = &mut self.heap;
+                let tables = heap.tables.as_mut_slice();
+                let funcs = heap.funcs.as_slice();
+                let upvalues = heap.upvalues.as_slice();
+                let strings = heap.strings.as_slice();
+                let intern_buckets = heap.intern_buckets.as_slice();
+                let th = &mut heap.threads[tid].as_mut().expect("live thread").data;
+                let init_frame_idx = th.frame_len - 1;
+                let init_fr = th.frames.as_slice()[init_frame_idx];
+                let init_fid = init_fr.func_id as usize;
+                let (init_code, init_consts, init_upvals) = match &funcs[init_fid] {
+                    Some(slot) => match &slot.data {
+                        LuaFunc::Closure(c) => (
+                            c.proto.fast_code.as_slice(),
+                            c.proto.gc_consts.as_slice(),
+                            c.upvalues.as_slice(),
+                        ),
+                        _ => unreachable!(),
+                    },
+                    None => unreachable!(),
+                };
+                let mut env = FastLoopEnv {
+                    frames: th.frames.as_mut_slice(),
+                    tables,
+                    funcs,
+                    upvalues,
+                    strings,
+                    intern_buckets,
+                    field_cache: &mut self.field_cache,
+                    consts: init_consts,
+                    cur_upvals: init_upvals,
+                    cur_fid: init_fid,
+                    frame_idx: init_frame_idx,
+                    top: th.top,
+                    tid,
+                    target_depth,
+                    no_open_or_tbc: th.open_upvalues.is_empty() && th.tbc_slots.is_empty(),
+                    ran: 0,
+                    slow_pc: None,
+                };
+                run_fast_loop(
+                    th.stack.as_mut_slice(),
+                    init_code,
+                    init_fr.base as usize,
+                    init_fr.pc as usize,
+                    budget,
+                    &mut env,
+                );
+                th.frame_len = env.frame_idx + 1;
+                th.top = env.top;
+                (env.ran, env.slow_pc)
+            };
+
+            self.instruction_count += (ran as u64).max(1);
+
+            let Some(op_pc) = slow_pc else {
+                if self.instruction_count >= limit {
+                    return Err(VmError::from_lua_error(LuaError::InstructionLimit {
+                        limit,
+                    }));
+                }
+                gc_countdown = 4099;
+                self.maybe_gc();
+                continue;
+            };
+            gc_countdown = gc_countdown.saturating_sub(ran);
+            if gc_countdown == 0 {
+                gc_countdown = 4099;
+                self.maybe_gc();
+            }
+
+            let (cur_fid, base) = {
+                let fr = self.heap.get_thread(tid).top_frame();
+                (fr.func_id as usize, fr.base as usize)
+            };
+            let op = self.heap.get_closure(cur_fid).proto.code[op_pc];
+
+            match op {
+                Op::GetUpval { dst, idx } => {
+                    let uv_id = self.heap.get_closure(cur_fid).upvalues[idx as usize];
+                    let val = self.read_upvalue(uv_id);
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = val;
+                }
+                Op::SetUpval { idx, src } => {
+                    let val = self.heap.get_thread(tid).stack[base + src as usize];
+                    let uv_id = self.heap.get_closure(cur_fid).upvalues[idx as usize];
+                    self.write_upvalue(uv_id, val);
+                }
+                Op::GetTable { dst, table, key } => {
+                    let (t, k) = self.read_pair(tid, base, table, key);
+                    let v = self.get_index(t, k)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = v;
+                }
+                Op::SetTable { table, key, val } => {
+                    let (t, k, v) = {
+                        let th = self.heap.get_thread(tid);
+                        (
+                            th.stack[base + table as usize],
+                            th.stack[base + key as usize],
+                            th.stack[base + val as usize],
+                        )
+                    };
+                    if let GcValue::Table(tbl_id) = t {
+                        if let GcValue::Int(i) = k {
+                            if i >= 1 {
+                                let ui = i as usize;
+                                let tbl = self.heap.get_table_mut(tbl_id);
+                                if ui <= tbl.array.len() && !tbl.array[ui - 1].is_nil() {
+                                    tbl.array[ui - 1] = v;
+                                    continue;
+                                }
+                                if ui == tbl.array.len() + 1
+                                    && tbl.metatable.is_none()
+                                    && !v.is_nil()
+                                    && !tbl.has_hash_ints
+                                {
+                                    let old_cap = tbl.array.capacity();
+                                    tbl.array.push(v);
+                                    if tbl.array.capacity() != old_cap {
+                                        self.heap
+                                            .update_table_memory(tbl_id)
+                                            .map_err(VmError::from_lua_error)?;
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else if self.heap.get_table(tbl_id).metatable.is_none() {
+                            let tbl = self.heap.get_table_mut(tbl_id);
+                            let old_cap = tbl.entries.capacity();
+                            tbl.raw_set(k, v)
+                                .map_err(|m| VmError::runtime(m.to_string()))?;
+                            if tbl.entries.capacity() != old_cap {
+                                self.heap
+                                    .update_table_memory(tbl_id)
+                                    .map_err(VmError::from_lua_error)?;
+                            }
+                            continue;
+                        }
+                    }
+                    self.set_index(t, k, v)?;
+                }
+                Op::GetField {
+                    dst,
+                    table,
+                    key_const,
+                } => {
+                    let t = self.heap.get_thread(tid).stack[base + table as usize];
+                    let k = self.heap.get_closure(cur_fid).proto.gc_consts[key_const as usize];
+                    if let (GcValue::Table(tbl_id), GcValue::Str(sid)) = (t, k) {
+                        let tbl = self.heap.get_table(tbl_id);
+                        if let Some(idx) = tbl.find_entry_str(sid) {
+                            let val = tbl.entries.as_slice()[idx].value;
+                            self.field_cache[(tbl_id ^ sid) & 63] = FieldCache {
+                                tbl_id: tbl_id as u32,
+                                sid: sid as u32,
+                                version: tbl.version,
+                                entry_idx: idx as u32,
+                            };
+                            if !val.is_nil() || tbl.metatable.is_none() {
+                                self.heap.get_thread_mut(tid).stack[base + dst as usize] = val;
+                                continue;
+                            }
+                        }
+                    }
+                    let v = self.get_index(t, k)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = v;
+                }
+                Op::SetField {
+                    table,
+                    key_const,
+                    val,
+                } => {
+                    let (t, v) = self.read_pair(tid, base, table, val);
+                    let k = self.heap.get_closure(cur_fid).proto.gc_consts[key_const as usize];
+                    self.set_index(t, k, v)?;
+                }
+                Op::GetTabUp {
+                    dst,
+                    upval,
+                    key_const,
+                } => {
+                    let (uv_id, k) = {
+                        let c = self.heap.get_closure(cur_fid);
+                        (
+                            c.upvalues[upval as usize],
+                            c.proto.gc_consts[key_const as usize],
+                        )
+                    };
+                    let env = self.read_upvalue(uv_id);
+                    if let (GcValue::Table(tbl_id), GcValue::Str(sid)) = (env, k) {
+                        let tbl = self.heap.get_table(tbl_id);
+                        if let Some(idx) = tbl.find_entry_str(sid) {
+                            let val = tbl.entries.as_slice()[idx].value;
+                            self.field_cache[(tbl_id ^ sid) & 63] = FieldCache {
+                                tbl_id: tbl_id as u32,
+                                sid: sid as u32,
+                                version: tbl.version,
+                                entry_idx: idx as u32,
+                            };
+                            if !val.is_nil() || tbl.metatable.is_none() {
+                                self.heap.get_thread_mut(tid).stack[base + dst as usize] = val;
+                                continue;
+                            }
+                        }
+                    }
+                    let v = self.get_index(env, k)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = v;
+                }
+                Op::SetTabUp {
+                    upval,
+                    key_const,
+                    val,
+                } => {
+                    let v = self.heap.get_thread(tid).stack[base + val as usize];
+                    let (uv_id, k) = {
+                        let c = self.heap.get_closure(cur_fid);
+                        (
+                            c.upvalues[upval as usize],
+                            c.proto.gc_consts[key_const as usize],
+                        )
+                    };
+                    let env = self.read_upvalue(uv_id);
+                    self.set_index(env, k, v)?;
+                }
+                Op::NewTable {
+                    dst,
+                    array_hint,
+                    hash_hint,
+                } => {
+                    let tbl_id = self
+                        .heap
+                        .alloc_table(array_hint as usize, hash_hint as usize)
+                        .map_err(VmError::from_lua_error)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] =
+                        GcValue::Table(tbl_id);
+                }
+                Op::SetList {
+                    table,
+                    start,
+                    count,
+                    offset,
+                } => {
+                    let (tbl_val, vals): (GcValue, Vec<GcValue>) = {
+                        let th = self.heap.get_thread(tid);
+                        let tv = th.stack[base + table as usize];
+                        let s = base + start as usize;
+                        let e = if count == MULTRET {
+                            th.top.max(s)
+                        } else {
+                            s + count as usize
+                        };
+                        (tv, th.stack[s..e].to_vec())
+                    };
+                    if let GcValue::Table(tbl_id) = tbl_val {
+                        let tbl = self.heap.get_table_mut(tbl_id);
+                        for (i, v) in vals.into_iter().enumerate() {
+                            let idx = (offset as i64) + (i as i64) + 1;
+                            tbl.raw_set(GcValue::Int(idx), v)
+                                .map_err(|m| VmError::runtime(m.to_string()))?;
+                        }
+                        self.heap
+                            .update_table_memory(tbl_id)
+                            .map_err(VmError::from_lua_error)?;
+                    }
+                }
+                Op::SelfOp {
+                    dst,
+                    obj,
+                    method_const,
+                } => {
+                    let obj_val = self.heap.get_thread(tid).stack[base + obj as usize];
+                    let key = self.heap.get_closure(cur_fid).proto.gc_consts[method_const as usize];
+                    let method_val = self.get_index(obj_val, key)?;
+                    let th = self.heap.get_thread_mut(tid);
+                    th.stack[base + dst as usize + 1] = obj_val;
+                    th.stack[base + dst as usize] = method_val;
+                }
+                Op::Add { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.arith_add(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Sub { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.arith_sub(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Mul { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.arith_mul(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::AddImm { dst, lhs, imm } => {
+                    let a = self.heap.get_thread(tid).stack[base + lhs as usize];
+                    let r = self.arith_add(a, GcValue::Int(imm as i64))?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::SubImm { dst, lhs, imm } => {
+                    let a = self.heap.get_thread(tid).stack[base + lhs as usize];
+                    let r = self.arith_sub(a, GcValue::Int(imm as i64))?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::MulImm { dst, lhs, imm } => {
+                    let a = self.heap.get_thread(tid).stack[base + lhs as usize];
+                    let r = self.arith_mul(a, GcValue::Int(imm as i64))?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Div { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.arith_div(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::IDiv { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.arith_idiv(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Mod { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.arith_mod(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Pow { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.arith_pow(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::BitAnd { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.bit_binop(a, b, "__band", |x, y| x & y)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::BitOr { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.bit_binop(a, b, "__bor", |x, y| x | y)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::BitXor { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.bit_binop(a, b, "__bxor", |x, y| x ^ y)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Shl { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.bit_binop(a, b, "__shl", lua_shl)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Shr { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.bit_binop(a, b, "__shr", lua_shr)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Concat { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.op_concat(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Eq { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.op_eq(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = GcValue::Bool(r);
+                }
+                Op::Ne { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = !self.op_eq(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = GcValue::Bool(r);
+                }
+                Op::Lt { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.op_lt(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = GcValue::Bool(r);
+                }
+                Op::Le { dst, lhs, rhs } => {
+                    let (a, b) = self.read_pair(tid, base, lhs, rhs);
+                    let r = self.op_le(a, b)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = GcValue::Bool(r);
+                }
+                Op::Neg { dst, src } => {
+                    let v = self.heap.get_thread(tid).stack[base + src as usize];
+                    let r = self.op_unm(v)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::Len { dst, src } => {
+                    let v = self.heap.get_thread(tid).stack[base + src as usize];
+                    let r = self.op_len(v)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::BitNot { dst, src } => {
+                    let v = self.heap.get_thread(tid).stack[base + src as usize];
+                    let r = self.op_bnot(v)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = r;
+                }
+                Op::JumpIfGeImm { lhs, imm, target } => {
+                    let a = self.heap.get_thread(tid).stack[base + lhs as usize];
+                    let is_lt = self.op_lt(a, GcValue::Int(imm as i64))?;
+                    if !is_lt {
+                        self.heap.get_thread_mut(tid).top_frame_mut().pc = target;
+                    }
+                }
+                Op::JumpIfGtImm { lhs, imm, target } => {
+                    let a = self.heap.get_thread(tid).stack[base + lhs as usize];
+                    let is_le = self.op_le(a, GcValue::Int(imm as i64))?;
+                    if !is_le {
+                        self.heap.get_thread_mut(tid).top_frame_mut().pc = target;
+                    }
+                }
+                Op::ForPrep {
+                    base: fb,
+                    exit_target,
+                } => {
+                    self.exec_for_prep(tid, base + fb as usize, exit_target)?;
+                }
+                Op::TForPrep { base: fb } => {
+                    let close_slot = base + fb as usize + 3;
+                    self.mark_tbc_slot(tid, close_slot)?;
+                }
+                Op::TForCall { base: fb, nvars } => {
+                    let b = base + fb as usize;
+                    let (iter_fn, state, ctrl) = {
+                        let th = self.heap.get_thread(tid);
+                        (th.stack[b], th.stack[b + 1], th.stack[b + 2])
+                    };
+                    let is_lua_closure = matches!(
+                        iter_fn,
+                        GcValue::Func(fid) if matches!(self.heap.get_func(fid), LuaFunc::Closure(_))
+                    );
+                    if is_lua_closure {
+                        let GcValue::Func(fid) = iter_fn else {
+                            unreachable!();
+                        };
+                        self.push_closure_frame(
+                            tid,
+                            fid,
+                            &[state, ctrl],
+                            FrameTarget {
+                                ret_dst: b + 4,
+                                expected_rets: nvars,
+                                is_boundary: false,
+                                pcall_handler: None,
+                            },
+                        )?;
+                    } else {
+                        let rets = self.call_value(iter_fn, &[state, ctrl])?;
+                        self.write_results(tid, b + 4, nvars, &rets);
+                    }
+                }
+                Op::Closure { dst, proto_idx } => {
+                    let (child_proto, parent_upvals) = {
+                        let c = self.heap.get_closure(cur_fid);
+                        (
+                            Rc::clone(&c.proto.child_protos[proto_idx as usize]),
+                            Rc::clone(&c.upvalues),
+                        )
+                    };
+                    let mut uvs = Vec::with_capacity(child_proto.upvalues.len());
+                    for desc in child_proto.upvalues.iter() {
+                        if desc.in_stack {
+                            let stack_idx = base + desc.index as usize;
+                            let uv_id = self.capture_open_upvalue(tid, stack_idx)?;
+                            uvs.push(uv_id);
+                        } else {
+                            uvs.push(parent_upvals[desc.index as usize]);
+                        }
+                    }
+                    let fid = self
+                        .heap
+                        .alloc_func(LuaFunc::Closure(LuaClosure {
+                            proto: child_proto,
+                            upvalues: Rc::new(uvs),
+                        }))
+                        .map_err(VmError::from_lua_error)?;
+                    self.heap.get_thread_mut(tid).stack[base + dst as usize] = GcValue::Func(fid);
+                }
+                Op::Call { func, nargs, nrets } => {
+                    let func_slot = base + func as usize;
+                    let req = CallReq {
+                        tid,
+                        func_slot,
+                        nargs,
+                        nrets,
+                        is_tail: false,
+                        target_depth,
+                    };
+                    if let Some(stop) = self.exec_call(req)? {
+                        return Ok(stop);
+                    }
+                }
+                Op::TailCall { func, nargs } => {
+                    let func_slot = base + func as usize;
+                    let req = CallReq {
+                        tid,
+                        func_slot,
+                        nargs,
+                        nrets: MULTRET,
+                        is_tail: true,
+                        target_depth,
+                    };
+                    if let Some(stop) = self.exec_call(req)? {
+                        return Ok(stop);
+                    }
+                }
+                Op::Return { start, count } => {
+                    let need_close = {
+                        let th = self.heap.get_thread(tid);
+                        !th.open_upvalues.is_empty() || !th.tbc_slots.is_empty()
+                    };
+                    let s = base + start as usize;
+                    let e = {
+                        let th = self.heap.get_thread(tid);
+                        if count == MULTRET {
+                            th.top.max(s)
+                        } else {
+                            s + count as usize
+                        }
+                    };
+                    let vals = self.heap.get_thread(tid).stack[s..e].to_vec();
+                    if need_close {
+                        self.close_upvalues_and_tbc(tid, base, None)?;
+                    }
+                    let popped = self.heap.get_thread_mut(tid).pop_frame();
+                    let out_vals = if popped.has_pcall() {
+                        let mut v = Vec::with_capacity(vals.len() + 1);
+                        v.push(GcValue::Bool(true));
+                        v.extend_from_slice(&vals);
+                        v
+                    } else {
+                        vals
+                    };
+                    if self.heap.get_thread(tid).frame_len <= target_depth {
+                        return Ok(LoopStop::Returned(out_vals));
+                    }
+                    self.write_results(
+                        tid,
+                        popped.ret_dst as usize,
+                        popped.expected_rets,
+                        &out_vals,
+                    );
+                }
+                Op::Vararg { dst, nrets } => {
+                    let th = self.heap.get_thread_mut(tid);
+                    let va_len = th.top_frame().vararg_len as usize;
+                    let va_start = th.vararg_pool.len().saturating_sub(va_len);
+                    let d = base + dst as usize;
+                    if nrets == MULTRET {
+                        th.ensure_stack(d + va_len + 1);
+                        th.stack[d..d + va_len]
+                            .copy_from_slice(&th.vararg_pool[va_start..va_start + va_len]);
+                        th.top = d + va_len;
+                    } else {
+                        let want = nrets as usize;
+                        th.ensure_stack(d + want + 1);
+                        let copy_n = va_len.min(want);
+                        th.stack[d..d + copy_n]
+                            .copy_from_slice(&th.vararg_pool[va_start..va_start + copy_n]);
+                        for i in copy_n..want {
+                            th.stack[d + i] = GcValue::Nil;
+                        }
+                    }
+                }
+                Op::MarkTbc { reg } => {
+                    self.mark_tbc_slot(tid, base + reg as usize)?;
+                }
+                Op::Close { from_reg } => {
+                    if from_reg != u16::MAX {
+                        let saved_top = self.heap.get_thread(tid).top;
+                        self.close_upvalues_and_tbc(tid, base + from_reg as usize, None)?;
+                        self.heap.get_thread_mut(tid).top = saved_top;
+                    }
+                }
+                Op::Move { .. }
+                | Op::LoadConst { .. }
+                | Op::LoadNil { .. }
+                | Op::LoadBool { .. }
+                | Op::LoadInt { .. }
+                | Op::Not { .. }
+                | Op::Jump { .. }
+                | Op::JumpIfFalse { .. }
+                | Op::JumpIfTrue { .. }
+                | Op::ForLoop { .. }
+                | Op::ForLoopStep1 { .. }
+                | Op::TForLoop { .. } => unreachable!(),
+            }
+        }
+    }
+
+    fn exec_call(&mut self, req: CallReq) -> VmResult<Option<LoopStop>> {
+        let tid = req.tid;
+        let func_slot = req.func_slot;
+        let nargs = req.nargs;
+        let nrets = req.nrets;
+        let is_tail = req.is_tail;
+
+        let (callee_raw, arg_start, arg_end) = {
+            let th = self.heap.get_thread(tid);
+            let f = th.stack[func_slot];
+            let s = func_slot + 1;
+            let e = if nargs == MULTRET {
+                th.top.max(s)
+            } else {
+                s + nargs as usize
+            };
+            (f, s, e)
+        };
+        let actual_nargs = arg_end - arg_start;
+
+        // Zero-allocation fast path for common non-tail, <=8-arg built-in calls without upvalues!
+        if !is_tail && actual_nargs <= 8 {
+            if let GcValue::Func(func_id) = callee_raw {
+                if let LuaFunc::Builtin { id, upvalues } = self.heap.get_func(func_id) {
+                    let bid = *id;
+                    if upvalues.is_empty()
+                        && bid != BuiltinId::Pcall
+                        && bid != BuiltinId::Xpcall
+                        && bid != BuiltinId::Pairs
+                    {
+                        let mut arg_buf = [GcValue::Nil; 8];
+                        {
+                            let th = self.heap.get_thread(tid);
+                            arg_buf[..actual_nargs]
+                                .copy_from_slice(&th.stack[arg_start..arg_start + actual_nargs]);
+                        }
+                        let outcome =
+                            stdlib::dispatch_builtin(self, bid, &[], &arg_buf[..actual_nargs])?;
+                        return self.finish_native_outcome(req, outcome);
+                    }
+                }
+            }
+        }
+
+        let mut callee = callee_raw;
+        let mut args = self.heap.get_thread(tid).stack[arg_start..arg_end].to_vec();
+
+        // Resolve `__call` metamethod chain
+        let mut depth = 0usize;
+        while !matches!(callee, GcValue::Func(_)) {
+            depth += 1;
+            if depth > MAX_TAG_LOOP {
+                return Err(VmError::runtime(
+                    "chain of '__call' metamethods too long".to_string(),
+                ));
+            }
+            let Some(mm) = self.get_metamethod(callee, "__call") else {
+                return Err(VmError::runtime(
+                    format!(
+                    "attempt to call a {} value",
+                    callee.type_name()
+                ),
+                ));
+            };
+            args.insert(0, callee);
+            callee = mm;
+        }
+
+        let GcValue::Func(func_id) = callee else {
+            unreachable!();
+        };
+
+        // Fast-path native `pcall` / `xpcall` / `pairs` (__pairs) onto the thread's Lua call stack
+        // so `coroutine.yield` works seamlessly inside them!
+        if let LuaFunc::Builtin { id, .. } = self.heap.get_func(func_id) {
+            let bid = *id;
+            if bid == BuiltinId::Pcall || bid == BuiltinId::Xpcall {
+                return self.exec_pcall_or_xpcall(req, bid, &args);
+            }
+            if bid == BuiltinId::Pairs {
+                if let Some(&target) = args.first() {
+                    if let Some(GcValue::Func(mm_fid)) = self.get_metamethod(target, "__pairs") {
+                        if matches!(self.heap.get_func(mm_fid), LuaFunc::Closure(_)) {
+                            self.push_closure_frame(
+                                tid,
+                                mm_fid,
+                                &[target],
+                                FrameTarget {
+                                    ret_dst: func_slot,
+                                    expected_rets: nrets,
+                                    is_boundary: false,
+                                    pcall_handler: None,
+                                },
+                            )?;
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+
+        let kind_tag = match self.heap.get_func(func_id) {
+            LuaFunc::Closure(_) => 0u8,
+            LuaFunc::Builtin { .. } => 1u8,
+            LuaFunc::Host(_) => 2u8,
+        };
+
+        if kind_tag == 0 {
+            if is_tail {
+                let caller = *self.heap.get_thread(tid).top_frame();
+                if !caller.is_boundary() && !caller.has_pcall() {
+                    self.close_upvalues_and_tbc(tid, caller.base as usize, None)?;
+                    self.heap.get_thread_mut(tid).pop_frame();
+                    self.push_closure_frame(
+                        tid,
+                        func_id,
+                        &args,
+                        FrameTarget {
+                            ret_dst: caller.ret_dst as usize,
+                            expected_rets: caller.expected_rets,
+                            is_boundary: false,
+                            pcall_handler: None,
+                        },
+                    )?;
+                    return Ok(None);
+                }
+            }
+            self.push_closure_frame(
+                tid,
+                func_id,
+                &args,
+                FrameTarget {
+                    ret_dst: func_slot,
+                    expected_rets: nrets,
+                    is_boundary: false,
+                    pcall_handler: None,
+                },
+            )?;
+            return Ok(None);
+        }
+
+        let outcome = if kind_tag == 1 {
+            let (bid, upvals) = match self.heap.get_func(func_id) {
+                LuaFunc::Builtin { id, upvalues } => (*id, upvalues.clone()),
+                _ => unreachable!(),
+            };
+            stdlib::dispatch_builtin(self, bid, &upvals, &args)?
+        } else {
+            let hid = match self.heap.get_func(func_id) {
+                LuaFunc::Host(h) => *h,
+                _ => unreachable!(),
+            };
+            self.invoke_host_fn(hid, &args)?
+        };
+
+        self.finish_native_outcome(req, outcome)
+    }
+
+    fn finish_native_outcome(
+        &mut self,
+        req: CallReq,
+        outcome: NativeOutcome,
+    ) -> VmResult<Option<LoopStop>> {
+        let tid = req.tid;
+        let func_slot = req.func_slot;
+        let nrets = req.nrets;
+        let is_tail = req.is_tail;
+        let target_depth = req.target_depth;
+
+        match outcome {
+            NativeOutcome::Return0 => {
+                if !is_tail {
+                    self.write_results(tid, func_slot, nrets, &[]);
+                    return Ok(None);
+                }
+                self.finish_native_tail_return(tid, target_depth, Vec::new())
+            }
+            NativeOutcome::Return1(v0) => {
+                if !is_tail {
+                    if nrets == 1 {
+                        let th = self.heap.get_thread_mut(tid);
+                        if func_slot < th.stack.len() {
+                            th.stack.as_mut_slice()[func_slot] = v0;
+                            return Ok(None);
+                        }
+                    }
+                    self.write_results(tid, func_slot, nrets, &[v0]);
+                    return Ok(None);
+                }
+                self.finish_native_tail_return(tid, target_depth, vec![v0])
+            }
+            NativeOutcome::Return2(v0, v1) => {
+                if !is_tail {
+                    if nrets == 2 {
+                        let th = self.heap.get_thread_mut(tid);
+                        if func_slot + 1 < th.stack.len() {
+                            let s = th.stack.as_mut_slice();
+                            s[func_slot] = v0;
+                            s[func_slot + 1] = v1;
+                            return Ok(None);
+                        }
+                    }
+                    self.write_results(tid, func_slot, nrets, &[v0, v1]);
+                    return Ok(None);
+                }
+                self.finish_native_tail_return(tid, target_depth, vec![v0, v1])
+            }
+            NativeOutcome::Return(vals) => {
+                if is_tail {
+                    return self.finish_native_tail_return(tid, target_depth, vals);
+                }
+                self.write_results(tid, func_slot, nrets, &vals);
+                Ok(None)
+            }
+            NativeOutcome::Yield(vals) => {
+                let th = self.heap.get_thread(tid);
+                if th.is_main || th.active_frames().iter().any(|f| f.is_boundary()) {
+                    return Err(VmError::runtime(
+                        "attempt to yield across a C-call boundary".to_string(),
+                    ));
+                }
+                let (ret_dst, ret_exp) = if is_tail {
+                    let caller = *self.heap.get_thread(tid).top_frame();
+                    if !caller.has_pcall() {
+                        self.close_upvalues_and_tbc(tid, caller.base as usize, None)?;
+                        self.heap.get_thread_mut(tid).pop_frame();
+                        (caller.ret_dst as usize, caller.expected_rets)
+                    } else {
+                        (func_slot, nrets)
+                    }
+                } else {
+                    (func_slot, nrets)
+                };
+                let th_mut = self.heap.get_thread_mut(tid);
+                th_mut.yield_values = vals;
+                th_mut.yield_ret_dst = ret_dst;
+                th_mut.yield_expected_rets = ret_exp;
+                th_mut.yielded = true;
+                Ok(Some(LoopStop::Yielded))
+            }
+            NativeOutcome::PushedFrame => Ok(None),
+        }
+    }
+
+    fn finish_native_tail_return(
+        &mut self,
+        tid: usize,
+        target_depth: usize,
+        vals: Vec<GcValue>,
+    ) -> VmResult<Option<LoopStop>> {
+        let caller = self.heap.get_thread_mut(tid).pop_frame();
+        let out_vals = if caller.has_pcall() {
+            let mut v = Vec::with_capacity(vals.len() + 1);
+            v.push(GcValue::Bool(true));
+            v.extend_from_slice(&vals);
+            v
+        } else {
+            vals
+        };
+        if self.heap.get_thread(tid).frame_len <= target_depth {
+            return Ok(Some(LoopStop::Returned(out_vals)));
+        }
+        self.write_results(
+            tid,
+            caller.ret_dst as usize,
+            caller.expected_rets,
+            &out_vals,
+        );
+        Ok(None)
+    }
+
+    fn exec_pcall_or_xpcall(
+        &mut self,
+        req: CallReq,
+        bid: BuiltinId,
+        args: &[GcValue],
+    ) -> VmResult<Option<LoopStop>> {
+        let tid = req.tid;
+        let func_slot = req.func_slot;
+        let nrets = req.nrets;
+        let is_tail = req.is_tail;
+        let target_depth = req.target_depth;
+        let (target, handler, call_args) = if bid == BuiltinId::Pcall {
+            if args.is_empty() {
+                let msg = self
+                    .heap
+                    .alloc_str("bad argument #1 to 'pcall' (value expected)")
+                    .map_err(VmError::from_lua_error)?;
+                self.write_results(
+                    tid,
+                    func_slot,
+                    nrets,
+                    &[GcValue::Bool(false), GcValue::Str(msg)],
+                );
+                return Ok(None);
+            }
+            (args[0], GcValue::Bool(true), &args[1..])
+        } else {
+            if args.len() < 2 {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'xpcall' (value expected)".to_string(),
+                ));
+            }
+            if !matches!(args[1], GcValue::Func(_)) {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'xpcall' (function expected)".to_string(),
+                ));
+            }
+            (args[0], args[1], &args[2..])
+        };
+
+        // If target is a Lua closure, push a protected frame directly so coroutine.yield works!
+        if let GcValue::Func(fid) = target {
+            if matches!(self.heap.get_func(fid), LuaFunc::Closure(_)) {
+                if is_tail {
+                    let caller = *self.heap.get_thread(tid).top_frame();
+                    if !caller.is_boundary() && !caller.has_pcall() {
+                        self.close_upvalues_and_tbc(tid, caller.base as usize, None)?;
+                        self.heap.get_thread_mut(tid).pop_frame();
+                        self.push_closure_frame(
+                            tid,
+                            fid,
+                            call_args,
+                            FrameTarget {
+                                ret_dst: caller.ret_dst as usize,
+                                expected_rets: caller.expected_rets,
+                                is_boundary: false,
+                                pcall_handler: Some(handler),
+                            },
+                        )?;
+                        return Ok(None);
+                    }
+                }
+                self.push_closure_frame(
+                    tid,
+                    fid,
+                    call_args,
+                    FrameTarget {
+                        ret_dst: func_slot,
+                        expected_rets: nrets,
+                        is_boundary: false,
+                        pcall_handler: Some(handler),
+                    },
+                )?;
+                return Ok(None);
+            }
+        }
+
+        // Non-closure target (builtin, host fn, or __call): call synchronously and catch errors
+        let res = self.call_value(target, call_args);
+        let out_vals = match res {
+            Ok(vals) => {
+                let mut v = Vec::with_capacity(vals.len() + 1);
+                v.push(GcValue::Bool(true));
+                v.extend_from_slice(&vals);
+                v
+            }
+            Err(ve) => {
+                if ve.uncatchable {
+                    return Err(ve);
+                }
+                let ev = self.vm_error_to_gc(&ve)?;
+                let handled = if bid == BuiltinId::Xpcall {
+                    match self.call_value(handler, &[ev]) {
+                        Ok(mut r) => r.pop().unwrap_or(GcValue::Nil),
+                        Err(he) => {
+                            if he.uncatchable {
+                                return Err(he);
+                            }
+                            let m = self
+                                .heap
+                                .alloc_str("error in error handling")
+                                .map_err(VmError::from_lua_error)?;
+                            GcValue::Str(m)
+                        }
+                    }
+                } else {
+                    ev
+                };
+                vec![GcValue::Bool(false), handled]
+            }
+        };
+
+        if is_tail {
+            let caller = self.heap.get_thread_mut(tid).pop_frame();
+            if self.heap.get_thread(tid).frame_len <= target_depth {
+                return Ok(Some(LoopStop::Returned(out_vals)));
+            }
+            self.write_results(
+                tid,
+                caller.ret_dst as usize,
+                caller.expected_rets,
+                &out_vals,
+            );
+        } else {
+            self.write_results(tid, func_slot, nrets, &out_vals);
+        }
+        Ok(None)
+    }
+
+    fn exec_for_prep(&mut self, tid: usize, b: usize, exit_target: u32) -> VmResult<()> {
+        let (raw_init, raw_limit, raw_step) = {
+            let th = self.heap.get_thread(tid);
+            (th.stack[b], th.stack[b + 1], th.stack[b + 2])
+        };
+
+        let init = self.coerce_to_number(raw_init).ok_or_else(|| {
+            VmError::runtime(
+                format!(
+                "bad 'for' initial value (number expected, got {})",
+                raw_init.type_name()
+            ),
+            )
+        })?;
+        let limit = self.coerce_to_number(raw_limit).ok_or_else(|| {
+            VmError::runtime(
+                format!(
+                "bad 'for' limit (number expected, got {})",
+                raw_limit.type_name()
+            ),
+            )
+        })?;
+        let step = self.coerce_to_number(raw_step).ok_or_else(|| {
+            VmError::runtime(
+                format!(
+                "bad 'for' step (number expected, got {})",
+                raw_step.type_name()
+            ),
+            )
+        })?;
+
+        // Lua 5.4 integer for-loop when init AND step are integers
+        if let (GcValue::Int(i_init), GcValue::Int(i_step)) = (init, step) {
+            if i_step == 0 {
+                return Err(VmError::runtime("'for' step is zero".to_string()));
+            }
+            let lim_opt: Option<i64> = match limit {
+                GcValue::Int(li) => Some(li),
+                GcValue::Float(lf) => {
+                    if lf.is_nan() {
+                        None
+                    } else if i_step > 0 {
+                        if lf >= 9223372036854775808.0 {
+                            Some(i64::MAX)
+                        } else if lf < -9223372036854775808.0 {
+                            None
+                        } else {
+                            Some(lf.floor() as i64)
+                        }
+                    } else if lf < -9223372036854775808.0 {
+                        Some(i64::MIN)
+                    } else if lf >= 9223372036854775808.0 {
+                        None
+                    } else {
+                        Some(lf.ceil() as i64)
+                    }
+                }
+                _ => None,
+            };
+
+            let Some(i_lim) = lim_opt else {
+                self.heap.get_thread_mut(tid).top_frame_mut().pc = exit_target;
+                return Ok(());
+            };
+
+            let skip = if i_step > 0 {
+                i_init > i_lim
+            } else {
+                i_init < i_lim
+            };
+            if skip {
+                self.heap.get_thread_mut(tid).top_frame_mut().pc = exit_target;
+                return Ok(());
+            }
+
+            // Compute exact remaining iteration count (unsigned) to prevent i64 wraparound!
+            let count: u64 = if i_step > 0 {
+                (i_lim as u64).wrapping_sub(i_init as u64) / (i_step as u64)
+            } else {
+                let abs_step = (0i64.wrapping_sub(i_step)) as u64;
+                (i_init as u64).wrapping_sub(i_lim as u64) / abs_step
+            };
+            let th = self.heap.get_thread_mut(tid);
+            th.stack[b] = GcValue::Int(i_init);
+            th.stack[b + 1] = GcValue::Int(count as i64); // remaining iterations as u64 bits
+            th.stack[b + 2] = GcValue::Int(i_step);
+            th.stack[b + 3] = GcValue::Int(i_init);
+            return Ok(());
+        }
+
+        // Float numeric for-loop
+        let fi = init.to_float().unwrap();
+        let fl = limit.to_float().unwrap();
+        let fs = step.to_float().unwrap();
+        if fs == 0.0 {
+            return Err(VmError::runtime("'for' step is zero".to_string()));
+        }
+        let skip = if fs > 0.0 { !(fi <= fl) } else { !(fi >= fl) };
+        let th = self.heap.get_thread_mut(tid);
+        if skip {
+            th.top_frame_mut().pc = exit_target;
+        } else {
+            th.stack[b] = GcValue::Float(fi);
+            th.stack[b + 1] = GcValue::Float(fl);
+            th.stack[b + 2] = GcValue::Float(fs);
+            th.stack[b + 3] = GcValue::Float(fi);
+        }
+        Ok(())
+    }
+
+    fn capture_open_upvalue(&mut self, tid: usize, stack_idx: usize) -> VmResult<usize> {
+        let existing = {
+            let open = &self.heap.get_thread(tid).open_upvalues;
+            let mut found = None;
+            for &uv_id in open.iter() {
+                if let Upvalue::Open {
+                    thread_id,
+                    stack_idx: si,
+                } = self.heap.get_upvalue(uv_id)
+                {
+                    if thread_id == tid && si == stack_idx {
+                        found = Some(uv_id);
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let uv_id = self
+            .heap
+            .alloc_upvalue(Upvalue::Open {
+                thread_id: tid,
+                stack_idx,
+            })
+            .map_err(VmError::from_lua_error)?;
+        self.heap.get_thread_mut(tid).open_upvalues.push(uv_id);
+        Ok(uv_id)
+    }
+
+    fn read_upvalue(&self, uv_id: usize) -> GcValue {
+        match self.heap.get_upvalue(uv_id) {
+            Upvalue::Closed(v) => v,
+            Upvalue::Open {
+                thread_id,
+                stack_idx,
+            } => self.heap.get_thread(thread_id).stack[stack_idx],
+        }
+    }
+
+    fn write_upvalue(&mut self, uv_id: usize, val: GcValue) {
+        match self.heap.get_upvalue(uv_id) {
+            Upvalue::Closed(_) => {
+                self.heap.set_upvalue(uv_id, Upvalue::Closed(val));
+            }
+            Upvalue::Open {
+                thread_id,
+                stack_idx,
+            } => {
+                self.heap.get_thread_mut(thread_id).stack[stack_idx] = val;
+            }
+        }
+    }
+
+    fn mark_tbc_slot(&mut self, tid: usize, stack_idx: usize) -> VmResult<()> {
+        let val = self.heap.get_thread(tid).stack[stack_idx];
+        if !val.is_truthy() {
+            return Ok(());
+        }
+        if self.get_metamethod(val, "__close").is_none() {
+            return Err(VmError::runtime(
+                "variable got a non-closable value".to_string(),
+            ));
+        }
+        self.heap.get_thread_mut(tid).tbc_slots.push(stack_idx);
+        Ok(())
+    }
+
+    fn close_upvalues_and_tbc(
+        &mut self,
+        tid: usize,
+        from_stack_idx: usize,
+        mut err_obj: Option<GcValue>,
+    ) -> VmResult<()> {
+        // 1. Close open upvalues at or above `from_stack_idx`
+        let open_list = std::mem::take(&mut self.heap.get_thread_mut(tid).open_upvalues);
+        let mut keep = Vec::new();
+        for uv_id in open_list {
+            if let Upvalue::Open {
+                thread_id,
+                stack_idx,
+            } = self.heap.get_upvalue(uv_id)
+            {
+                if thread_id == tid && stack_idx >= from_stack_idx {
+                    let val = self.heap.get_thread(tid).stack[stack_idx];
+                    self.heap.set_upvalue(uv_id, Upvalue::Closed(val));
+                } else {
+                    keep.push(uv_id);
+                }
+            }
+        }
+        self.heap.get_thread_mut(tid).open_upvalues = keep;
+
+        // 2. Pop & invoke `<close>` to-be-closed slots in reverse (LIFO) order
+        let mut tbc_err: Option<VmError> = None;
+        loop {
+            let slot_opt = {
+                let slots = &mut self.heap.get_thread_mut(tid).tbc_slots;
+                if let Some(&last) = slots.last() {
+                    if last >= from_stack_idx {
+                        slots.pop()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let Some(slot) = slot_opt else {
+                break;
+            };
+            let val = self.heap.get_thread(tid).stack[slot];
+            if !val.is_truthy() {
+                continue;
+            }
+            let Some(mm) = self.get_metamethod(val, "__close") else {
+                continue;
+            };
+            let err_arg = err_obj.unwrap_or(GcValue::Nil);
+            if let Err(ve) = self.call_value(mm, &[val, err_arg]) {
+                if ve.uncatchable {
+                    return Err(ve);
+                }
+                err_obj = Some(self.vm_error_to_gc(&ve)?);
+                tbc_err = Some(ve);
+            }
+        }
+
+        if let Some(ve) = tbc_err {
+            return Err(ve);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read_pair(&self, tid: usize, base: usize, lhs: u16, rhs: u16) -> (GcValue, GcValue) {
+        let th = self.heap.get_thread(tid);
+        (th.stack[base + lhs as usize], th.stack[base + rhs as usize])
+    }
+
+    // =========================================================================
+    // Metatables & Metamethod Dispatch
+    // =========================================================================
+
+    pub(crate) fn get_metatable(&self, val: GcValue) -> Option<usize> {
+        match val {
+            GcValue::Table(id) => self.heap.get_table(id).metatable,
+            GcValue::UserData(id) => self.heap.get_userdata(id).metatable,
+            GcValue::Nil => self.type_mts.nil_mt,
+            GcValue::Bool(_) => self.type_mts.bool_mt,
+            GcValue::Int(_) | GcValue::Float(_) => self.type_mts.number_mt,
+            GcValue::Str(_) => self.type_mts.string_mt,
+            GcValue::Func(_) => self.type_mts.func_mt,
+            GcValue::Thread(_) => self.type_mts.thread_mt,
+        }
+    }
+
+    pub(crate) fn get_metamethod(&mut self, val: GcValue, name: &str) -> Option<GcValue> {
+        let mt = self.get_metatable(val)?;
+        let key_id = self.heap.alloc_str(name).ok()?;
+        let mm = self.heap.get_table(mt).raw_get(GcValue::Str(key_id));
+        if mm.is_nil() { None } else { Some(mm) }
+    }
+
+    pub(crate) fn get_index(&mut self, mut obj: GcValue, key: GcValue) -> VmResult<GcValue> {
+        for _ in 0..MAX_TAG_LOOP {
+            let is_table = if let GcValue::Table(tid) = obj {
+                let v = self.heap.get_table(tid).raw_get(key);
+                if !v.is_nil() {
+                    return Ok(v);
+                }
+                true
+            } else {
+                false
+            };
+
+            let Some(mm) = self.get_metamethod(obj, "__index") else {
+                if is_table {
+                    return Ok(GcValue::Nil);
+                }
+                return Err(VmError::runtime(
+                    format!(
+                    "attempt to index a {} value",
+                    obj.type_name()
+                ),
+                ));
+            };
+
+            if matches!(mm, GcValue::Func(_)) {
+                let rets = self.call_value(mm, &[obj, key])?;
+                return Ok(rets.first().copied().unwrap_or(GcValue::Nil));
+            }
+            obj = mm;
+        }
+        Err(VmError::runtime(
+            "'__index' chain too long; possible loop".to_string(),
+        ))
+    }
+
+    pub(crate) fn set_index(
+        &mut self,
+        mut obj: GcValue,
+        key: GcValue,
+        val: GcValue,
+    ) -> VmResult<()> {
+        for _ in 0..MAX_TAG_LOOP {
+            let is_table = if let GcValue::Table(tid) = obj {
+                let existing = self.heap.get_table(tid).raw_get(key);
+                if !existing.is_nil() {
+                    self.heap
+                        .get_table_mut(tid)
+                        .raw_set(key, val)
+                        .map_err(|m| VmError::runtime(m.to_string()))?;
+                    self.heap
+                        .update_table_memory(tid)
+                        .map_err(VmError::from_lua_error)?;
+                    return Ok(());
+                }
+                true
+            } else {
+                false
+            };
+
+            let Some(mm) = self.get_metamethod(obj, "__newindex") else {
+                if is_table {
+                    if let GcValue::Table(tid) = obj {
+                        self.heap
+                            .get_table_mut(tid)
+                            .raw_set(key, val)
+                            .map_err(|m| VmError::runtime(m.to_string()))?;
+                        self.heap
+                            .update_table_memory(tid)
+                            .map_err(VmError::from_lua_error)?;
+                        return Ok(());
+                    }
+                }
+                return Err(VmError::runtime(
+                    format!(
+                    "attempt to index a {} value",
+                    obj.type_name()
+                ),
+                ));
+            };
+
+            if matches!(mm, GcValue::Func(_)) {
+                let _ = self.call_value(mm, &[obj, key, val])?;
+                return Ok(());
+            }
+            obj = mm;
+        }
+        Err(VmError::runtime(
+            "'__newindex' chain too long; possible loop".to_string(),
+        ))
+    }
+
+    // =========================================================================
+    // Arithmetic, Bitwise, String, and Comparison Operations
+    // =========================================================================
+
+    pub(crate) fn coerce_to_number(&self, val: GcValue) -> Option<GcValue> {
+        match val {
+            GcValue::Int(_) | GcValue::Float(_) => Some(val),
+            GcValue::Str(id) => {
+                let bytes = self.heap.get_string(id);
+                let s = std::str::from_utf8(bytes).ok()?;
+                match parse_lua_numeral(s)? {
+                    TokenKind::Int(i) => Some(GcValue::Int(i)),
+                    TokenKind::Float(f) => Some(GcValue::Float(f)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn coerce_to_int(&self, val: GcValue) -> Option<i64> {
+        let num = self.coerce_to_number(val)?;
+        num.to_int_exact()
+    }
+
+    fn try_bin_mm(&mut self, a: GcValue, b: GcValue, mm_name: &str) -> VmResult<Option<GcValue>> {
+        if let Some(mm) = self
+            .get_metamethod(a, mm_name)
+            .or_else(|| self.get_metamethod(b, mm_name))
+        {
+            let rets = self.call_value(mm, &[a, b])?;
+            return Ok(Some(rets.first().copied().unwrap_or(GcValue::Nil)));
+        }
+        Ok(None)
+    }
+
+    fn arith_add(&mut self, a: GcValue, b: GcValue) -> VmResult<GcValue> {
+        match (a, b) {
+            (GcValue::Int(x), GcValue::Int(y)) => return Ok(GcValue::Int(x.wrapping_add(y))),
+            (GcValue::Float(x), GcValue::Float(y)) => return Ok(GcValue::Float(x + y)),
+            (GcValue::Int(x), GcValue::Float(y)) => return Ok(GcValue::Float((x as f64) + y)),
+            (GcValue::Float(x), GcValue::Int(y)) => return Ok(GcValue::Float(x + (y as f64))),
+            _ => {}
+        }
+        if let (Some(na), Some(nb)) = (self.coerce_to_number(a), self.coerce_to_number(b)) {
+            return self.arith_add(na, nb);
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__add")? {
+            return Ok(r);
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform arithmetic on a {} value",
+            bad_arith_type(a, b)
+        ),
+        ))
+    }
+
+    fn arith_sub(&mut self, a: GcValue, b: GcValue) -> VmResult<GcValue> {
+        match (a, b) {
+            (GcValue::Int(x), GcValue::Int(y)) => return Ok(GcValue::Int(x.wrapping_sub(y))),
+            (GcValue::Float(x), GcValue::Float(y)) => return Ok(GcValue::Float(x - y)),
+            (GcValue::Int(x), GcValue::Float(y)) => return Ok(GcValue::Float((x as f64) - y)),
+            (GcValue::Float(x), GcValue::Int(y)) => return Ok(GcValue::Float(x - (y as f64))),
+            _ => {}
+        }
+        if let (Some(na), Some(nb)) = (self.coerce_to_number(a), self.coerce_to_number(b)) {
+            return self.arith_sub(na, nb);
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__sub")? {
+            return Ok(r);
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform arithmetic on a {} value",
+            bad_arith_type(a, b)
+        ),
+        ))
+    }
+
+    fn arith_mul(&mut self, a: GcValue, b: GcValue) -> VmResult<GcValue> {
+        match (a, b) {
+            (GcValue::Int(x), GcValue::Int(y)) => return Ok(GcValue::Int(x.wrapping_mul(y))),
+            (GcValue::Float(x), GcValue::Float(y)) => return Ok(GcValue::Float(x * y)),
+            (GcValue::Int(x), GcValue::Float(y)) => return Ok(GcValue::Float((x as f64) * y)),
+            (GcValue::Float(x), GcValue::Int(y)) => return Ok(GcValue::Float(x * (y as f64))),
+            _ => {}
+        }
+        if let (Some(na), Some(nb)) = (self.coerce_to_number(a), self.coerce_to_number(b)) {
+            return self.arith_mul(na, nb);
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__mul")? {
+            return Ok(r);
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform arithmetic on a {} value",
+            bad_arith_type(a, b)
+        ),
+        ))
+    }
+
+    fn arith_div(&mut self, a: GcValue, b: GcValue) -> VmResult<GcValue> {
+        if let (Some(x), Some(y)) = (a.to_float(), b.to_float()) {
+            return Ok(GcValue::Float(x / y));
+        }
+        if let (Some(na), Some(nb)) = (self.coerce_to_number(a), self.coerce_to_number(b)) {
+            return Ok(GcValue::Float(
+                na.to_float().unwrap() / nb.to_float().unwrap(),
+            ));
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__div")? {
+            return Ok(r);
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform arithmetic on a {} value",
+            bad_arith_type(a, b)
+        ),
+        ))
+    }
+
+    fn arith_idiv(&mut self, a: GcValue, b: GcValue) -> VmResult<GcValue> {
+        match (a, b) {
+            (GcValue::Int(x), GcValue::Int(y)) => {
+                if y == 0 {
+                    return Err(VmError::runtime("attempt to divide by zero".to_string()));
+                }
+                return Ok(GcValue::Int(lua_idiv(x, y)));
+            }
+            (GcValue::Float(_), _) | (_, GcValue::Float(_))
+                if a.to_float().is_some() && b.to_float().is_some() =>
+            {
+                return Ok(GcValue::Float(
+                    (a.to_float().unwrap() / b.to_float().unwrap()).floor(),
+                ));
+            }
+            _ => {}
+        }
+        if let (Some(na), Some(nb)) = (self.coerce_to_number(a), self.coerce_to_number(b)) {
+            return self.arith_idiv(na, nb);
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__idiv")? {
+            return Ok(r);
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform arithmetic on a {} value",
+            bad_arith_type(a, b)
+        ),
+        ))
+    }
+
+    fn arith_mod(&mut self, a: GcValue, b: GcValue) -> VmResult<GcValue> {
+        match (a, b) {
+            (GcValue::Int(x), GcValue::Int(y)) => {
+                if y == 0 {
+                    return Err(VmError::runtime("attempt to perform 'n%0'".to_string()));
+                }
+                return Ok(GcValue::Int(lua_imod(x, y)));
+            }
+            (GcValue::Float(_), _) | (_, GcValue::Float(_))
+                if a.to_float().is_some() && b.to_float().is_some() =>
+            {
+                return Ok(GcValue::Float(lua_fmod_floor(
+                    a.to_float().unwrap(),
+                    b.to_float().unwrap(),
+                )));
+            }
+            _ => {}
+        }
+        if let (Some(na), Some(nb)) = (self.coerce_to_number(a), self.coerce_to_number(b)) {
+            return self.arith_mod(na, nb);
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__mod")? {
+            return Ok(r);
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform arithmetic on a {} value",
+            bad_arith_type(a, b)
+        ),
+        ))
+    }
+
+    fn arith_pow(&mut self, a: GcValue, b: GcValue) -> VmResult<GcValue> {
+        if let (Some(x), Some(y)) = (a.to_float(), b.to_float()) {
+            return Ok(GcValue::Float(x.powf(y)));
+        }
+        if let (Some(na), Some(nb)) = (self.coerce_to_number(a), self.coerce_to_number(b)) {
+            return Ok(GcValue::Float(
+                na.to_float().unwrap().powf(nb.to_float().unwrap()),
+            ));
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__pow")? {
+            return Ok(r);
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform arithmetic on a {} value",
+            bad_arith_type(a, b)
+        ),
+        ))
+    }
+
+    fn bit_binop<F>(&mut self, a: GcValue, b: GcValue, mm_name: &str, op: F) -> VmResult<GcValue>
+    where
+        F: Fn(i64, i64) -> i64,
+    {
+        if let (Some(x), Some(y)) = (self.coerce_to_int(a), self.coerce_to_int(b)) {
+            return Ok(GcValue::Int(op(x, y)));
+        }
+        if let Some(r) = self.try_bin_mm(a, b, mm_name)? {
+            return Ok(r);
+        }
+        if matches!(a, GcValue::Float(_)) || matches!(b, GcValue::Float(_)) {
+            return Err(VmError::runtime(
+                "number has no integer representation".to_string(),
+            ));
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform bitwise operation on a {} value",
+            bad_arith_type(a, b)
+        ),
+        ))
+    }
+
+    fn op_unm(&mut self, v: GcValue) -> VmResult<GcValue> {
+        match v {
+            GcValue::Int(x) => return Ok(GcValue::Int(x.wrapping_neg())),
+            GcValue::Float(x) => return Ok(GcValue::Float(-x)),
+            _ => {}
+        }
+        if let Some(nv) = self.coerce_to_number(v) {
+            return self.op_unm(nv);
+        }
+        if let Some(mm) = self.get_metamethod(v, "__unm") {
+            let rets = self.call_value(mm, &[v, v])?;
+            return Ok(rets.first().copied().unwrap_or(GcValue::Nil));
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform arithmetic on a {} value",
+            v.type_name()
+        ),
+        ))
+    }
+
+    fn op_bnot(&mut self, v: GcValue) -> VmResult<GcValue> {
+        if let Some(x) = self.coerce_to_int(v) {
+            return Ok(GcValue::Int(!x));
+        }
+        if let Some(mm) = self.get_metamethod(v, "__bnot") {
+            let rets = self.call_value(mm, &[v, v])?;
+            return Ok(rets.first().copied().unwrap_or(GcValue::Nil));
+        }
+        if matches!(v, GcValue::Float(_)) {
+            return Err(VmError::runtime(
+                "number has no integer representation".to_string(),
+            ));
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to perform bitwise operation on a {} value",
+            v.type_name()
+        ),
+        ))
+    }
+
+    fn op_len(&mut self, v: GcValue) -> VmResult<GcValue> {
+        if let GcValue::Str(id) = v {
+            return Ok(GcValue::Int(self.heap.get_string(id).len() as i64));
+        }
+        if let Some(mm) = self.get_metamethod(v, "__len") {
+            let rets = self.call_value(mm, &[v, v])?;
+            return Ok(rets.first().copied().unwrap_or(GcValue::Nil));
+        }
+        if let GcValue::Table(id) = v {
+            return Ok(GcValue::Int(self.heap.get_table(id).raw_len() as i64));
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to get length of a {} value",
+            v.type_name()
+        ),
+        ))
+    }
+
+    fn op_concat(&mut self, a: GcValue, b: GcValue) -> VmResult<GcValue> {
+        // Zero-allocation stack-buffer fast path for short `str .. int` / `str .. str`
+        match (a, b) {
+            (GcValue::Str(sa), GcValue::Int(ib)) => {
+                let mut tmp = [0u8; 64];
+                let a_len = self.heap.get_string(sa).len();
+                if a_len <= 40 {
+                    tmp[..a_len].copy_from_slice(self.heap.get_string(sa));
+                    let n_len = write_i64_ascii(ib, &mut tmp[a_len..]);
+                    let sid = self
+                        .heap
+                        .alloc_bytes(&tmp[..a_len + n_len])
+                        .map_err(VmError::from_lua_error)?;
+                    return Ok(GcValue::Str(sid));
+                }
+            }
+            (GcValue::Str(sa), GcValue::Str(sb)) => {
+                let a_len = self.heap.get_string(sa).len();
+                let b_len = self.heap.get_string(sb).len();
+                if a_len + b_len <= 64 {
+                    let mut tmp = [0u8; 64];
+                    tmp[..a_len].copy_from_slice(self.heap.get_string(sa));
+                    tmp[a_len..a_len + b_len].copy_from_slice(self.heap.get_string(sb));
+                    let sid = self
+                        .heap
+                        .alloc_bytes(&tmp[..a_len + b_len])
+                        .map_err(VmError::from_lua_error)?;
+                    return Ok(GcValue::Str(sid));
+                }
+            }
+            _ => {}
+        }
+        let a_ok = matches!(a, GcValue::Str(_) | GcValue::Int(_) | GcValue::Float(_));
+        let b_ok = matches!(b, GcValue::Str(_) | GcValue::Int(_) | GcValue::Float(_));
+        if a_ok && b_ok {
+            let mut buf = self.primitive_to_bytes(a);
+            buf.extend_from_slice(&self.primitive_to_bytes(b));
+            let sid = self
+                .heap
+                .alloc_string(buf)
+                .map_err(VmError::from_lua_error)?;
+            return Ok(GcValue::Str(sid));
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__concat")? {
+            return Ok(r);
+        }
+        let bad = if !a_ok { a.type_name() } else { b.type_name() };
+        Err(VmError::runtime(
+            format!(
+            "attempt to concatenate a {} value",
+            bad
+        ),
+        ))
+    }
+
+    pub(crate) fn op_eq(&mut self, a: GcValue, b: GcValue) -> VmResult<bool> {
+        if a.raw_eq(b) {
+            return Ok(true);
+        }
+        let can_mm = matches!(
+            (a, b),
+            (GcValue::Table(_), GcValue::Table(_)) | (GcValue::UserData(_), GcValue::UserData(_))
+        );
+        if can_mm {
+            if let Some(mm) = self
+                .get_metamethod(a, "__eq")
+                .or_else(|| self.get_metamethod(b, "__eq"))
+            {
+                let rets = self.call_value(mm, &[a, b])?;
+                return Ok(rets.first().copied().unwrap_or(GcValue::Nil).is_truthy());
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn op_lt(&mut self, a: GcValue, b: GcValue) -> VmResult<bool> {
+        match (a, b) {
+            (GcValue::Int(x), GcValue::Int(y)) => return Ok(x < y),
+            (GcValue::Float(x), GcValue::Float(y)) => return Ok(x < y),
+            (GcValue::Int(x), GcValue::Float(y)) => return Ok(int_lt_float(x, y)),
+            (GcValue::Float(x), GcValue::Int(y)) => return Ok(float_lt_int(x, y)),
+            (GcValue::Str(x), GcValue::Str(y)) => {
+                return Ok(self.heap.get_string(x) < self.heap.get_string(y));
+            }
+            _ => {}
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__lt")? {
+            return Ok(r.is_truthy());
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to compare {} with {}",
+            a.type_name(),
+            b.type_name()
+        ),
+        ))
+    }
+
+    pub(crate) fn op_le(&mut self, a: GcValue, b: GcValue) -> VmResult<bool> {
+        match (a, b) {
+            (GcValue::Int(x), GcValue::Int(y)) => return Ok(x <= y),
+            (GcValue::Float(x), GcValue::Float(y)) => return Ok(x <= y),
+            (GcValue::Int(x), GcValue::Float(y)) => return Ok(int_le_float(x, y)),
+            (GcValue::Float(x), GcValue::Int(y)) => return Ok(float_le_int(x, y)),
+            (GcValue::Str(x), GcValue::Str(y)) => {
+                return Ok(self.heap.get_string(x) <= self.heap.get_string(y));
+            }
+            _ => {}
+        }
+        if let Some(r) = self.try_bin_mm(a, b, "__le")? {
+            return Ok(r.is_truthy());
+        }
+        if let Some(r) = self.try_bin_mm(b, a, "__lt")? {
+            return Ok(!r.is_truthy());
+        }
+        Err(VmError::runtime(
+            format!(
+            "attempt to compare {} with {}",
+            a.type_name(),
+            b.type_name()
+        ),
+        ))
+    }
+
+    pub(crate) fn primitive_to_bytes(&self, v: GcValue) -> Vec<u8> {
+        match v {
+            GcValue::Str(id) => self.heap.get_string(id).to_vec(),
+            GcValue::Int(i) => i.to_string().into_bytes(),
+            GcValue::Float(f) => format_lua_float(f).into_bytes(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Formats any Lua value via `__tostring` metamethod (or `__name` + pointer-like tag).
+    pub(crate) fn tostring_value(&mut self, v: GcValue) -> VmResult<Vec<u8>> {
+        if let Some(mm) = self.get_metamethod(v, "__tostring") {
+            let rets = self.call_value(mm, &[v])?;
+            let rv = rets.first().copied().unwrap_or(GcValue::Nil);
+            match rv {
+                GcValue::Str(id) => return Ok(self.heap.get_string(id).to_vec()),
+                GcValue::Int(_) | GcValue::Float(_) => return Ok(self.primitive_to_bytes(rv)),
+                _ => {
+                    return Err(VmError::runtime(
+                        "'__tostring' must return a string".to_string(),
+                    ));
+                }
+            }
+        }
+        let s = match v {
+            GcValue::Nil => "nil".to_string(),
+            GcValue::Bool(b) => if b { "true" } else { "false" }.to_string(),
+            GcValue::Int(i) => i.to_string(),
+            GcValue::Float(f) => format_lua_float(f),
+            GcValue::Str(id) => return Ok(self.heap.get_string(id).to_vec()),
+            GcValue::Table(id) => {
+                if let Some(GcValue::Str(nid)) = self.get_metamethod(v, "__name") {
+                    let name = String::from_utf8_lossy(self.heap.get_string(nid));
+                    format!("{}: 0x{:08x}", name, id)
+                } else {
+                    format!("table: 0x{:08x}", id)
+                }
+            }
+            GcValue::Func(id) => format!("function: 0x{:08x}", id),
+            GcValue::Thread(id) => format!("thread: 0x{:08x}", id),
+            GcValue::UserData(id) => {
+                if let Some(GcValue::Str(nid)) = self.get_metamethod(v, "__name") {
+                    let name = String::from_utf8_lossy(self.heap.get_string(nid));
+                    format!("{}: 0x{:08x}", name, id)
+                } else {
+                    let tname = &self.heap.get_userdata(id).type_name;
+                    format!("{}: 0x{:08x}", tname, id)
+                }
+            }
+        };
+        Ok(s.into_bytes())
+    }
+}
+
+#[derive(Copy, Clone)]
+struct CallReq {
+    tid: usize,
+    func_slot: usize,
+    nargs: u16,
+    nrets: u16,
+    is_tail: bool,
+    target_depth: usize,
+}
+
+enum PcallUnwind {
+    Continue,
+    Returned(Vec<GcValue>),
+    Uncaught,
+}
+
+enum LoopStop {
+    Returned(Vec<GcValue>),
+    Yielded,
+}
+
+fn write_i64_ascii(n: i64, dst: &mut [u8]) -> usize {
+    if n == 0 {
+        dst[0] = b'0';
+        return 1;
+    }
+    let neg = n < 0;
+    let mut mag: u64 = if neg {
+        (0i64.wrapping_sub(n)) as u64
+    } else {
+        n as u64
+    };
+    let mut rev = [0u8; 24];
+    let mut len = 0usize;
+    while mag > 0 {
+        rev[len] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        len += 1;
+    }
+    let mut pos = 0usize;
+    if neg {
+        dst[pos] = b'-';
+        pos += 1;
+    }
+    for i in (0..len).rev() {
+        dst[pos] = rev[i];
+        pos += 1;
+    }
+    pos
+}
+
+fn bad_arith_type(a: GcValue, b: GcValue) -> &'static str {
+    if !matches!(a, GcValue::Int(_) | GcValue::Float(_)) {
+        a.type_name()
+    } else {
+        b.type_name()
+    }
+}
+
+/// Lua 5.4 integer floor division.
+pub(crate) fn lua_idiv(a: i64, b: i64) -> i64 {
+    if a == i64::MIN && b == -1 {
+        return i64::MIN;
+    }
+    let mut q = a / b;
+    let r = a % b;
+    if r != 0 && ((a < 0) != (b < 0)) {
+        q -= 1;
+    }
+    q
+}
+
+/// Lua 5.4 integer floor modulo.
+pub(crate) fn lua_imod(a: i64, b: i64) -> i64 {
+    if a == i64::MIN && b == -1 {
+        return 0;
+    }
+    let mut r = a % b;
+    if r != 0 && ((a < 0) != (b < 0)) {
+        r += b;
+    }
+    r
+}
+
+/// Lua 5.4 float floor modulo.
+pub(crate) fn lua_fmod_floor(a: f64, b: f64) -> f64 {
+    if b == 0.0 || a.is_infinite() || a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if b.is_infinite() {
+        if a == 0.0 || (a > 0.0) == (b > 0.0) {
+            return a;
+        }
+        return b;
+    }
+    let mut m = a % b;
+    if m != 0.0 && ((m < 0.0) != (b < 0.0)) {
+        m += b;
+    }
+    m
+}
+
+/// Lua 5.4 bitwise left shift (supports negative shift counts).
+pub(crate) fn lua_shl(a: i64, b: i64) -> i64 {
+    if b < 0 {
+        let amt = b.unsigned_abs();
+        if amt >= 64 {
+            0
+        } else {
+            ((a as u64) >> (amt as u32)) as i64
+        }
+    } else {
+        let amt = b as u64;
+        if amt >= 64 {
+            0
+        } else {
+            ((a as u64) << (amt as u32)) as i64
+        }
+    }
+}
+
+/// Lua 5.4 bitwise logical right shift (supports negative shift counts).
+pub(crate) fn lua_shr(a: i64, b: i64) -> i64 {
+    if b < 0 {
+        let amt = b.unsigned_abs();
+        if amt >= 64 {
+            0
+        } else {
+            ((a as u64) << (amt as u32)) as i64
+        }
+    } else {
+        let amt = b as u64;
+        if amt >= 64 {
+            0
+        } else {
+            ((a as u64) >> (amt as u32)) as i64
+        }
+    }
+}
+
+/// Formats a Lua 5.4 float so integral floats display `.0` (e.g. `1.0`, `-0.0`, `inf`, `-inf`,
+/// `nan`).
+pub(crate) fn format_lua_float(f: f64) -> String {
+    if f.is_nan() {
+        return "nan".to_string();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_negative() {
+            "-inf".to_string()
+        } else {
+            "inf".to_string()
+        };
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        };
+    }
+    let s = format!("{}", f);
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        format!("{}.0", s)
+    } else {
+        s
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct FieldCache {
+    pub(crate) tbl_id: u32,
+    pub(crate) sid: u32,
+    pub(crate) version: u32,
+    pub(crate) entry_idx: u32,
+}
+
+struct FastLoopEnv<'a> {
+    frames: &'a mut [CallFrame],
+    tables: &'a mut [Option<GcSlot<LuaTable>>],
+    funcs: &'a [Option<GcSlot<LuaFunc>>],
+    upvalues: &'a [Option<GcSlot<Upvalue>>],
+    strings: &'a [Option<GcSlot<Vec<u8>>>],
+    intern_buckets: &'a [u32],
+    field_cache: &'a mut [FieldCache; 64],
+    consts: &'a [GcValue],
+    cur_upvals: &'a [usize],
+    cur_fid: usize,
+    frame_idx: usize,
+    top: usize,
+    tid: usize,
+    target_depth: usize,
+    no_open_or_tbc: bool,
+    ran: u32,
+    slow_pc: Option<usize>,
+}
+
+/// True zero-`bl` leaf fast-path VM dispatch loop operating purely on slices with minimal live
+/// loop registers (`stack`, `code`, `base`, `pc`, `ran`, `budget`, `env`).
+#[inline(never)]
+fn run_fast_loop(
+    stack: &mut [GcValue],
+    mut code: &[u64],
+    mut base: usize,
+    mut pc: usize,
+    budget: u32,
+    env: &mut FastLoopEnv<'_>,
+) {
+    let mut ran: u32 = 0;
+
+    let exit_pc = loop {
+        let inst = code[pc];
+        pc += 1;
+        let tag = (inst & 0xFF) as u8;
+        if tag < 8 {
+            match tag {
+                // 0: OP_FOR_LOOP_STEP1 (read-only loop var aliased to R[b], literal step 1)
+                0 => {
+                    let b = base + (((inst >> 8) & 0xFFFF) as usize);
+                    match (stack[b], stack[b + 1]) {
+                        (GcValue::Int(idx), GcValue::Int(rem_bits)) => {
+                            let rem = rem_bits as u64;
+                            if rem > 0 {
+                                stack[b] = GcValue::Int(idx.wrapping_add(1));
+                                stack[b + 1] = GcValue::Int((rem - 1) as i64);
+                                pc = (inst >> 32) as usize;
+                                ran += 1;
+                                if ran >= budget {
+                                    break None;
+                                }
+                            }
+                        }
+                        (GcValue::Float(idx), GcValue::Float(lim)) => {
+                            let next_idx = idx + 1.0;
+                            if next_idx <= lim {
+                                stack[b] = GcValue::Float(next_idx);
+                                pc = (inst >> 32) as usize;
+                                ran += 1;
+                                if ran >= budget {
+                                    break None;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // 1: OP_ADD
+                1 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let lhs = ((inst >> 24) & 0xFFFF) as usize;
+                    let rhs = ((inst >> 40) & 0xFFFF) as usize;
+                    match (stack[base + lhs], stack[base + rhs]) {
+                        (GcValue::Int(x), GcValue::Int(y)) => {
+                            stack[base + dst] = GcValue::Int(x.wrapping_add(y));
+                        }
+                        (GcValue::Float(x), GcValue::Float(y)) => {
+                            stack[base + dst] = GcValue::Float(x + y);
+                        }
+                        _ => break Some(pc - 1),
+                    }
+                }
+                // 2: OP_SUB_IMM
+                2 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let lhs = ((inst >> 24) & 0xFFFF) as usize;
+                    let imm = (inst as i64) >> 40;
+                    match stack[base + lhs] {
+                        GcValue::Int(x) => {
+                            stack[base + dst] = GcValue::Int(x.wrapping_sub(imm));
+                        }
+                        GcValue::Float(x) => {
+                            stack[base + dst] = GcValue::Float(x - (imm as f64));
+                        }
+                        _ => break Some(pc - 1),
+                    }
+                }
+                // 3: OP_JUMP_IF_GE_IMM
+                3 => {
+                    let lhs = ((inst >> 8) & 0xFFFF) as usize;
+                    let imm = (((inst >> 24) as u16) as i16) as i64;
+                    if let GcValue::Int(x) = stack[base + lhs] {
+                        if x >= imm {
+                            pc = (inst >> 40) as usize;
+                        }
+                    } else {
+                        break Some(pc - 1);
+                    }
+                }
+                // 4: OP_GET_TABUP (L1 cache hit only; miss exits to slow path to populate)
+                4 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let upval = ((inst >> 24) & 0xFFFF) as usize;
+                    let key_const = (inst >> 40) as usize;
+                    let uv_id = env.cur_upvals[upval];
+                    let tab_env = match &env.upvalues[uv_id] {
+                        Some(slot) => match slot.data {
+                            Upvalue::Closed(v) => v,
+                            Upvalue::Open {
+                                thread_id,
+                                stack_idx,
+                            } if thread_id == env.tid => stack[stack_idx],
+                            _ => break Some(pc - 1),
+                        },
+                        None => break Some(pc - 1),
+                    };
+                    if let GcValue::Table(tbl_id) = tab_env {
+                        if let GcValue::Str(sid) = env.consts[key_const] {
+                            let ce = env.field_cache[(tbl_id ^ sid) & 63];
+                            if ce.tbl_id == tbl_id as u32 && ce.sid == sid as u32 {
+                                if let Some(tslot) = &env.tables[tbl_id] {
+                                    let tbl = &tslot.data;
+                                    if ce.version == tbl.version {
+                                        let fast_v =
+                                            tbl.entries.as_slice()[ce.entry_idx as usize].value;
+                                        if !matches!(fast_v, GcValue::Nil)
+                                            || matches!(tbl.metatable, None)
+                                        {
+                                            stack[base + dst] = fast_v;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break Some(pc - 1);
+                }
+                // 5: OP_CALL (fixed-arg Lua closure call, zero `bl` calls)
+                5 => {
+                    ran += 1;
+                    if ran > budget {
+                        pc -= 1;
+                        break None;
+                    }
+                    let func = ((inst >> 8) & 0xFFFF) as usize;
+                    let nargs = ((inst >> 24) & 0xFFFF) as u16;
+                    let nrets = ((inst >> 40) & 0xFFFF) as u16;
+                    let func_slot = base + func;
+                    if nargs != MULTRET {
+                        if let GcValue::Func(fid) = stack[func_slot] {
+                            if let Some(fslot) = &env.funcs[fid] {
+                                if let LuaFunc::Closure(c) = &fslot.data {
+                                    let new_base = func_slot + 1;
+                                    let actual_nargs = nargs as usize;
+                                    let nparams = c.proto.num_params as usize;
+                                    let max_stack = c.proto.max_stack as usize;
+                                    let span = if max_stack > nparams {
+                                        max_stack
+                                    } else {
+                                        nparams
+                                    };
+                                    let needed = new_base + span + 8;
+                                    let fi = env.frame_idx;
+                                    if fi + 1 < MAX_CALL_DEPTH
+                                        && needed <= stack.len()
+                                        && !(c.proto.is_vararg && actual_nargs > nparams)
+                                    {
+                                        env.frames[fi].pc = pc as u32;
+                                        if actual_nargs < nparams {
+                                            for i in actual_nargs..nparams {
+                                                stack[new_base + i] = GcValue::Nil;
+                                            }
+                                        }
+                                        env.top = new_base + max_stack;
+                                        let next_fi = fi + 1;
+                                        env.frame_idx = next_fi;
+                                        env.frames[next_fi] = CallFrame {
+                                            func_id: fid as u32,
+                                            base: new_base as u32,
+                                            pc: 0,
+                                            ret_dst: func_slot as u32,
+                                            vararg_len: 0,
+                                            max_stack: max_stack as u16,
+                                            expected_rets: nrets,
+                                            flags: 0,
+                                        };
+                                        if fid != env.cur_fid {
+                                            env.cur_fid = fid;
+                                            code = c.proto.fast_code.as_slice();
+                                            env.consts = c.proto.gc_consts.as_slice();
+                                            env.cur_upvals = c.upvalues.as_slice();
+                                        }
+                                        base = new_base;
+                                        pc = 0;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break Some(pc - 1);
+                }
+                // 6: OP_RETURN
+                6 => {
+                    let fi = env.frame_idx;
+                    let cur_fr = env.frames[fi];
+                    if env.no_open_or_tbc
+                        && (cur_fr.flags & (FRAME_PCALL | FRAME_VARARGS)) == 0
+                        && fi > env.target_depth
+                    {
+                        let start = ((inst >> 8) & 0xFFFF) as usize;
+                        let count = ((inst >> 24) & 0xFFFF) as u16;
+                        let s = base + start;
+                        let e = if count == MULTRET {
+                            if env.top > s { env.top } else { s }
+                        } else {
+                            s + count as usize
+                        };
+                        let nvals = e - s;
+                        let dst = cur_fr.ret_dst as usize;
+                        let exp = cur_fr.expected_rets;
+                        if exp == 1 {
+                            stack[dst] = if nvals > 0 { stack[s] } else { GcValue::Nil };
+                            let prev_fi = fi - 1;
+                            env.frame_idx = prev_fi;
+                            let caller = env.frames[prev_fi];
+                            env.top = (caller.base as usize) + (caller.max_stack as usize);
+                            let caller_fid = caller.func_id as usize;
+                            base = caller.base as usize;
+                            pc = caller.pc as usize;
+                            if caller_fid != env.cur_fid {
+                                env.cur_fid = caller_fid;
+                                if let Some(fslot) = &env.funcs[caller_fid] {
+                                    if let LuaFunc::Closure(cc) = &fslot.data {
+                                        code = cc.proto.fast_code.as_slice();
+                                        env.consts = cc.proto.gc_consts.as_slice();
+                                        env.cur_upvals = cc.upvalues.as_slice();
+                                    }
+                                }
+                            }
+                            continue;
+                        } else if exp == MULTRET && dst + nvals + 1 <= stack.len() {
+                            if dst <= s {
+                                for i in 0..nvals {
+                                    stack[dst + i] = stack[s + i];
+                                }
+                            } else {
+                                for i in (0..nvals).rev() {
+                                    stack[dst + i] = stack[s + i];
+                                }
+                            }
+                            env.top = dst + nvals;
+                            let prev_fi = fi - 1;
+                            env.frame_idx = prev_fi;
+                            let caller = env.frames[prev_fi];
+                            let caller_fid = caller.func_id as usize;
+                            base = caller.base as usize;
+                            pc = caller.pc as usize;
+                            if caller_fid != env.cur_fid {
+                                env.cur_fid = caller_fid;
+                                if let Some(fslot) = &env.funcs[caller_fid] {
+                                    if let LuaFunc::Closure(cc) = &fslot.data {
+                                        code = cc.proto.fast_code.as_slice();
+                                        env.consts = cc.proto.gc_consts.as_slice();
+                                        env.cur_upvals = cc.upvalues.as_slice();
+                                    }
+                                }
+                            }
+                            continue;
+                        } else if exp != MULTRET && dst + (exp as usize) + 1 <= stack.len() {
+                            let want = exp as usize;
+                            let copy_n = if nvals < want { nvals } else { want };
+                            if dst <= s {
+                                for i in 0..copy_n {
+                                    stack[dst + i] = stack[s + i];
+                                }
+                            } else {
+                                for i in (0..copy_n).rev() {
+                                    stack[dst + i] = stack[s + i];
+                                }
+                            }
+                            for i in copy_n..want {
+                                stack[dst + i] = GcValue::Nil;
+                            }
+                            let prev_fi = fi - 1;
+                            env.frame_idx = prev_fi;
+                            let caller = env.frames[prev_fi];
+                            env.top = (caller.base as usize) + (caller.max_stack as usize);
+                            let caller_fid = caller.func_id as usize;
+                            base = caller.base as usize;
+                            pc = caller.pc as usize;
+                            if caller_fid != env.cur_fid {
+                                env.cur_fid = caller_fid;
+                                if let Some(fslot) = &env.funcs[caller_fid] {
+                                    if let LuaFunc::Closure(cc) = &fslot.data {
+                                        code = cc.proto.fast_code.as_slice();
+                                        env.consts = cc.proto.gc_consts.as_slice();
+                                        env.cur_upvals = cc.upvalues.as_slice();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    break Some(pc - 1);
+                }
+                // 7: OP_GET_TABLE (inline array + inline FxHash string lookup, zero `bl` calls)
+                _ => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let table = ((inst >> 24) & 0xFFFF) as usize;
+                    let key = ((inst >> 40) & 0xFFFF) as usize;
+                    let t = stack[base + table];
+                    let k = stack[base + key];
+                    if let GcValue::Table(tbl_id) = t {
+                        if let Some(tslot) = &env.tables[tbl_id] {
+                            let tbl = &tslot.data;
+                            match k {
+                                GcValue::Int(i) => {
+                                    let arr = tbl.array.as_slice();
+                                    if i >= 1 && (i as usize) <= arr.len() {
+                                        let fast_v = arr[(i - 1) as usize];
+                                        if !matches!(fast_v, GcValue::Nil)
+                                            || matches!(tbl.metatable, None)
+                                        {
+                                            stack[base + dst] = fast_v;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                GcValue::Str(sid) => {
+                                    let buckets = tbl.buckets.as_slice();
+                                    let cap = buckets.len();
+                                    let mut fast_v = GcValue::Nil;
+                                    if cap != 0 {
+                                        let entries = tbl.entries.as_slice();
+                                        let mask = cap - 1;
+                                        let h = ((sid as u64) ^ 0x400)
+                                            .wrapping_mul(0x517C_C1B7_2722_0A95);
+                                        let mut slot = (h as usize) & mask;
+                                        loop {
+                                            let idx = buckets[slot];
+                                            if idx == u32::MAX {
+                                                break;
+                                            }
+                                            let e = entries[idx as usize];
+                                            if matches!(e.key, TableKey::Str(ksid) if ksid == sid) {
+                                                fast_v = e.value;
+                                                break;
+                                            }
+                                            slot = (slot + 1) & mask;
+                                        }
+                                    }
+                                    if !matches!(fast_v, GcValue::Nil)
+                                        || matches!(tbl.metatable, None)
+                                    {
+                                        stack[base + dst] = fast_v;
+                                        continue;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    break Some(pc - 1);
+                }
+            }
+        } else if tag < 16 {
+            match tag {
+                // 8: OP_SET_TABLE (inline array update + inline existing hash-str update)
+                8 => {
+                    let table = ((inst >> 8) & 0xFFFF) as usize;
+                    let key = ((inst >> 24) & 0xFFFF) as usize;
+                    let val = ((inst >> 40) & 0xFFFF) as usize;
+                    let t = stack[base + table];
+                    let k = stack[base + key];
+                    let v = stack[base + val];
+                    if let GcValue::Table(tbl_id) = t {
+                        if let Some(tslot) = &mut env.tables[tbl_id] {
+                            let tbl = &mut tslot.data;
+                            if let GcValue::Int(i) = k {
+                                if i >= 1 {
+                                    let ui = i as usize;
+                                    let arr = tbl.array.as_mut_slice();
+                                    if ui <= arr.len() && !matches!(arr[ui - 1], GcValue::Nil) {
+                                        arr[ui - 1] = v;
+                                        continue;
+                                    }
+                                }
+                            } else if let GcValue::Str(sid) = k {
+                                if matches!(tbl.metatable, None) && !matches!(v, GcValue::Nil) {
+                                    let buckets = tbl.buckets.as_slice();
+                                    let cap = buckets.len();
+                                    if cap != 0 {
+                                        let entries = tbl.entries.as_mut_slice();
+                                        let mask = cap - 1;
+                                        let h = ((sid as u64) ^ 0x400)
+                                            .wrapping_mul(0x517C_C1B7_2722_0A95);
+                                        let mut slot = (h as usize) & mask;
+                                        let mut updated = false;
+                                        loop {
+                                            let idx = buckets[slot];
+                                            if idx == u32::MAX {
+                                                break;
+                                            }
+                                            if matches!(
+                                                entries[idx as usize].key,
+                                                TableKey::Str(ksid) if ksid == sid
+                                            ) {
+                                                if !matches!(
+                                                    entries[idx as usize].value,
+                                                    GcValue::Nil
+                                                ) {
+                                                    entries[idx as usize].value = v;
+                                                    updated = true;
+                                                }
+                                                break;
+                                            }
+                                            slot = (slot + 1) & mask;
+                                        }
+                                        if updated {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break Some(pc - 1);
+                }
+                // 9: OP_CONCAT (leaf-loop `str .. non-neg int` intern-table hit fast path)
+                9 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let lhs = ((inst >> 24) & 0xFFFF) as usize;
+                    let rhs = ((inst >> 40) & 0xFFFF) as usize;
+                    if let (GcValue::Str(sa), GcValue::Int(ib)) =
+                        (stack[base + lhs], stack[base + rhs])
+                    {
+                        if ib >= 0 {
+                            if let Some(sslot) = &env.strings[sa] {
+                                let prefix = sslot.data.as_slice();
+                                let plen = prefix.len();
+                                let cap = env.intern_buckets.len();
+                                if plen <= 16 && cap != 0 {
+                                    let mut buf = [0u8; 36];
+                                    let mut k = 0usize;
+                                    while k < plen {
+                                        buf[k] = prefix[k];
+                                        k += 1;
+                                    }
+                                    let mut n = ib as u64;
+                                    if n == 0 {
+                                        buf[k] = b'0';
+                                        k += 1;
+                                    } else {
+                                        let mut rev = [0u8; 20];
+                                        let mut rlen = 0usize;
+                                        while n > 0 {
+                                            rev[rlen] = b'0' + ((n % 10) as u8);
+                                            n /= 10;
+                                            rlen += 1;
+                                        }
+                                        while rlen > 0 {
+                                            rlen -= 1;
+                                            buf[k] = rev[rlen];
+                                            k += 1;
+                                        }
+                                    }
+                                    let total_len = k;
+                                    let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ (total_len as u64);
+                                    let mut hi = 0usize;
+                                    while hi < total_len {
+                                        h ^= buf[hi] as u64;
+                                        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                                        hi += 1;
+                                    }
+                                    let mask = cap - 1;
+                                    let mut slot = (h as usize) & mask;
+                                    let mut found: Option<usize> = None;
+                                    loop {
+                                        let sid = env.intern_buckets[slot];
+                                        if sid == u32::MAX {
+                                            break;
+                                        }
+                                        if let Some(cand_slot) = &env.strings[sid as usize] {
+                                            let cand = cand_slot.data.as_slice();
+                                            if cand.len() == total_len {
+                                                let mut eq = true;
+                                                let mut j = 0usize;
+                                                while j < total_len {
+                                                    if cand[j] != buf[j] {
+                                                        eq = false;
+                                                        break;
+                                                    }
+                                                    j += 1;
+                                                }
+                                                if eq {
+                                                    found = Some(sid as usize);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        slot = (slot + 1) & mask;
+                                    }
+                                    if let Some(hit_sid) = found {
+                                        stack[base + dst] = GcValue::Str(hit_sid);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break Some(pc - 1);
+                }
+                // 10: OP_MUL_IMM
+                10 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let lhs = ((inst >> 24) & 0xFFFF) as usize;
+                    let imm = (inst as i64) >> 40;
+                    match stack[base + lhs] {
+                        GcValue::Int(x) => {
+                            stack[base + dst] = GcValue::Int(x.wrapping_mul(imm));
+                        }
+                        GcValue::Float(x) => {
+                            stack[base + dst] = GcValue::Float(x * (imm as f64));
+                        }
+                        _ => break Some(pc - 1),
+                    }
+                }
+                // 11: OP_ADD_IMM
+                11 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let lhs = ((inst >> 24) & 0xFFFF) as usize;
+                    let imm = (inst as i64) >> 40;
+                    match stack[base + lhs] {
+                        GcValue::Int(x) => {
+                            stack[base + dst] = GcValue::Int(x.wrapping_add(imm));
+                        }
+                        GcValue::Float(x) => {
+                            stack[base + dst] = GcValue::Float(x + (imm as f64));
+                        }
+                        _ => break Some(pc - 1),
+                    }
+                }
+                // 12: OP_MOVE
+                12 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let src = ((inst >> 24) & 0xFFFF) as usize;
+                    stack[base + dst] = stack[base + src];
+                }
+                // 13: OP_LOAD_CONST
+                13 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let idx = (inst >> 32) as usize;
+                    stack[base + dst] = env.consts[idx];
+                }
+                // 14: OP_LOAD_INT
+                14 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let val = (inst as i64) >> 32;
+                    stack[base + dst] = GcValue::Int(val);
+                }
+                // 15: OP_GET_FIELD (L1 cache hit only; miss exits to slow path to populate)
+                _ => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let table = ((inst >> 24) & 0xFFFF) as usize;
+                    let key_const = (inst >> 40) as usize;
+                    if let GcValue::Table(tbl_id) = stack[base + table] {
+                        if let GcValue::Str(sid) = env.consts[key_const] {
+                            let ce = env.field_cache[(tbl_id ^ sid) & 63];
+                            if ce.tbl_id == tbl_id as u32 && ce.sid == sid as u32 {
+                                if let Some(tslot) = &env.tables[tbl_id] {
+                                    let tbl = &tslot.data;
+                                    if ce.version == tbl.version {
+                                        let fast_v =
+                                            tbl.entries.as_slice()[ce.entry_idx as usize].value;
+                                        if !matches!(fast_v, GcValue::Nil)
+                                            || matches!(tbl.metatable, None)
+                                        {
+                                            stack[base + dst] = fast_v;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break Some(pc - 1);
+                }
+            }
+        } else if tag < 31 {
+            match tag {
+                // 16: OP_GET_UPVAL
+                16 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let idx = ((inst >> 24) & 0xFFFF) as usize;
+                    let uv_id = env.cur_upvals[idx];
+                    match &env.upvalues[uv_id] {
+                        Some(slot) => match slot.data {
+                            Upvalue::Closed(v) => {
+                                stack[base + dst] = v;
+                            }
+                            Upvalue::Open {
+                                thread_id,
+                                stack_idx,
+                            } if thread_id == env.tid => {
+                                stack[base + dst] = stack[stack_idx];
+                            }
+                            _ => break Some(pc - 1),
+                        },
+                        None => break Some(pc - 1),
+                    }
+                }
+                // 17: OP_SUB
+                17 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let lhs = ((inst >> 24) & 0xFFFF) as usize;
+                    let rhs = ((inst >> 40) & 0xFFFF) as usize;
+                    match (stack[base + lhs], stack[base + rhs]) {
+                        (GcValue::Int(x), GcValue::Int(y)) => {
+                            stack[base + dst] = GcValue::Int(x.wrapping_sub(y));
+                        }
+                        (GcValue::Float(x), GcValue::Float(y)) => {
+                            stack[base + dst] = GcValue::Float(x - y);
+                        }
+                        _ => break Some(pc - 1),
+                    }
+                }
+                // 18: OP_MUL
+                18 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let lhs = ((inst >> 24) & 0xFFFF) as usize;
+                    let rhs = ((inst >> 40) & 0xFFFF) as usize;
+                    match (stack[base + lhs], stack[base + rhs]) {
+                        (GcValue::Int(x), GcValue::Int(y)) => {
+                            stack[base + dst] = GcValue::Int(x.wrapping_mul(y));
+                        }
+                        (GcValue::Float(x), GcValue::Float(y)) => {
+                            stack[base + dst] = GcValue::Float(x * y);
+                        }
+                        _ => break Some(pc - 1),
+                    }
+                }
+                // 19: OP_LT
+                19 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let lhs = ((inst >> 24) & 0xFFFF) as usize;
+                    let rhs = ((inst >> 40) & 0xFFFF) as usize;
+                    match (stack[base + lhs], stack[base + rhs]) {
+                        (GcValue::Int(x), GcValue::Int(y)) => {
+                            stack[base + dst] = GcValue::Bool(x < y);
+                        }
+                        (GcValue::Float(x), GcValue::Float(y)) => {
+                            stack[base + dst] = GcValue::Bool(x < y);
+                        }
+                        _ => break Some(pc - 1),
+                    }
+                }
+                // 20: OP_LE
+                20 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let lhs = ((inst >> 24) & 0xFFFF) as usize;
+                    let rhs = ((inst >> 40) & 0xFFFF) as usize;
+                    match (stack[base + lhs], stack[base + rhs]) {
+                        (GcValue::Int(x), GcValue::Int(y)) => {
+                            stack[base + dst] = GcValue::Bool(x <= y);
+                        }
+                        (GcValue::Float(x), GcValue::Float(y)) => {
+                            stack[base + dst] = GcValue::Bool(x <= y);
+                        }
+                        _ => break Some(pc - 1),
+                    }
+                }
+                // 21: OP_NOT
+                21 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let src = ((inst >> 24) & 0xFFFF) as usize;
+                    let falsy = matches!(stack[base + src], GcValue::Nil | GcValue::Bool(false));
+                    stack[base + dst] = GcValue::Bool(falsy);
+                }
+                // 22: OP_JUMP
+                22 => {
+                    let t = (inst >> 32) as usize;
+                    if t <= pc {
+                        ran += 1;
+                        if ran >= budget {
+                            pc = t;
+                            break None;
+                        }
+                    }
+                    pc = t;
+                }
+                // 23: OP_JUMP_IF_FALSE
+                23 => {
+                    let reg = ((inst >> 8) & 0xFFFF) as usize;
+                    if matches!(stack[base + reg], GcValue::Nil | GcValue::Bool(false)) {
+                        pc = (inst >> 32) as usize;
+                    }
+                }
+                // 24: OP_JUMP_IF_TRUE
+                24 => {
+                    let reg = ((inst >> 8) & 0xFFFF) as usize;
+                    if !matches!(stack[base + reg], GcValue::Nil | GcValue::Bool(false)) {
+                        pc = (inst >> 32) as usize;
+                    }
+                }
+                // 25: OP_JUMP_IF_GT_IMM
+                25 => {
+                    let lhs = ((inst >> 8) & 0xFFFF) as usize;
+                    let imm = (((inst >> 24) as u16) as i16) as i64;
+                    if let GcValue::Int(x) = stack[base + lhs] {
+                        if x > imm {
+                            pc = (inst >> 40) as usize;
+                        }
+                    } else {
+                        break Some(pc - 1);
+                    }
+                }
+                // 26: OP_LOAD_NIL
+                26 => {
+                    let start = base + (((inst >> 8) & 0xFFFF) as usize);
+                    let count = ((inst >> 24) & 0xFFFF) as usize;
+                    for i in 0..count {
+                        stack[start + i] = GcValue::Nil;
+                    }
+                }
+                // 27: OP_LOAD_BOOL
+                27 => {
+                    let dst = ((inst >> 8) & 0xFFFF) as usize;
+                    let val = ((inst >> 24) & 0xFFFF) != 0;
+                    stack[base + dst] = GcValue::Bool(val);
+                }
+                // 28: OP_FOR_LOOP (general step / mutable or captured loop var)
+                28 => {
+                    let b = base + (((inst >> 8) & 0xFFFF) as usize);
+                    match (stack[b], stack[b + 1], stack[b + 2]) {
+                        (GcValue::Int(idx), GcValue::Int(rem_bits), GcValue::Int(step)) => {
+                            let rem = rem_bits as u64;
+                            if rem > 0 {
+                                let next_idx = idx.wrapping_add(step);
+                                stack[b] = GcValue::Int(next_idx);
+                                stack[b + 1] = GcValue::Int((rem - 1) as i64);
+                                stack[b + 3] = GcValue::Int(next_idx);
+                                pc = (inst >> 32) as usize;
+                                ran += 1;
+                                if ran >= budget {
+                                    break None;
+                                }
+                            }
+                        }
+                        (GcValue::Float(idx), GcValue::Float(lim), GcValue::Float(step)) => {
+                            let next_idx = idx + step;
+                            let cont = if step > 0.0 {
+                                next_idx <= lim
+                            } else {
+                                next_idx >= lim
+                            };
+                            if cont {
+                                stack[b] = GcValue::Float(next_idx);
+                                stack[b + 3] = GcValue::Float(next_idx);
+                                pc = (inst >> 32) as usize;
+                                ran += 1;
+                                if ran >= budget {
+                                    break None;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // 29: OP_TFOR_LOOP
+                29 => {
+                    let b = base + (((inst >> 8) & 0xFFFF) as usize);
+                    let first_var = stack[b + 4];
+                    if !matches!(first_var, GcValue::Nil) {
+                        stack[b + 2] = first_var;
+                        pc = (inst >> 32) as usize;
+                        ran += 1;
+                        if ran >= budget {
+                            break None;
+                        }
+                    }
+                }
+                // 30: OP_TAIL_CALL (fixed-arg Lua closure tail call, zero `bl` calls)
+                _ => {
+                    ran += 1;
+                    if ran > budget {
+                        pc -= 1;
+                        break None;
+                    }
+                    let func = ((inst >> 8) & 0xFFFF) as usize;
+                    let nargs = ((inst >> 24) & 0xFFFF) as u16;
+                    let func_slot = base + func;
+                    let fi = env.frame_idx;
+                    let cur_fr = env.frames[fi];
+                    if nargs != MULTRET
+                        && env.no_open_or_tbc
+                        && (cur_fr.flags & (FRAME_BOUNDARY | FRAME_PCALL | FRAME_VARARGS)) == 0
+                    {
+                        if let GcValue::Func(fid) = stack[func_slot] {
+                            if let Some(fslot) = &env.funcs[fid] {
+                                if let LuaFunc::Closure(c) = &fslot.data {
+                                    let arg_start = func_slot + 1;
+                                    let actual_nargs = nargs as usize;
+                                    let nparams = c.proto.num_params as usize;
+                                    let max_stack = c.proto.max_stack as usize;
+                                    let span = if max_stack > nparams {
+                                        max_stack
+                                    } else {
+                                        nparams
+                                    };
+                                    let needed = base + span + 8;
+                                    if needed <= stack.len()
+                                        && !(c.proto.is_vararg && actual_nargs > nparams)
+                                    {
+                                        let copy_n = if actual_nargs < nparams {
+                                            actual_nargs
+                                        } else {
+                                            nparams
+                                        };
+                                        for i in 0..copy_n {
+                                            stack[base + i] = stack[arg_start + i];
+                                        }
+                                        for i in copy_n..nparams {
+                                            stack[base + i] = GcValue::Nil;
+                                        }
+                                        env.top = base + max_stack;
+                                        env.frames[fi].func_id = fid as u32;
+                                        env.frames[fi].pc = 0;
+                                        env.frames[fi].max_stack = max_stack as u16;
+                                        if fid != env.cur_fid {
+                                            env.cur_fid = fid;
+                                            code = c.proto.fast_code.as_slice();
+                                            env.consts = c.proto.gc_consts.as_slice();
+                                            env.cur_upvals = c.upvalues.as_slice();
+                                        }
+                                        pc = 0;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break Some(pc - 1);
+                }
+            }
+        } else {
+            break Some(pc - 1);
+        }
+    };
+
+    env.frames[env.frame_idx].pc = pc as u32;
+    env.ran = ran;
+    env.slow_pc = exit_pc;
+}

@@ -1,0 +1,869 @@
+//! Complete Lua 5.4 pattern matching engine (`find`, `match`, `gmatch`, `gsub`)
+//! supporting character classes (`%a..%z`, complements), sets `[...]`, quantifiers
+//! (`* + - ?`), captures `(...)`, position captures `()`, backreferences `%1..%9`,
+//! balanced matches `%bxy`, and frontier patterns `%f[set]`.
+
+const MAX_CAPTURES: usize = 32;
+const MAX_MATCH_DEPTH: usize = 200;
+
+/// Single captured value produced by a pattern match.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum CaptureVal {
+    /// Byte slice `[start..end]` in the subject byte string.
+    Slice(usize, usize),
+    /// 1-based byte position produced by an empty capture `()`.
+    Position(usize),
+}
+
+/// Successful match result including full match bounds and captures.
+#[derive(Clone, Debug)]
+pub(crate) struct MatchResult {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) captures: Vec<CaptureVal>,
+}
+
+#[derive(Copy, Clone)]
+struct CapState {
+    start: u32,
+    /// `>= 0`: finished length; `-1`: unfinished; `-2`: position capture (`start` holds 1-based
+    /// pos).
+    len: i32,
+}
+
+const CAP_UNFINISHED: i32 = -1;
+const CAP_POSITION: i32 = -2;
+const MATCH_NONE: isize = -1;
+const MATCH_ERR: isize = -2;
+
+struct MatchState<'a> {
+    src: &'a [u8],
+    pat: &'a [u8],
+    captures: [CapState; MAX_CAPTURES],
+    num_captures: usize,
+    depth: usize,
+    err: Option<String>,
+}
+
+impl<'a> MatchState<'a> {
+    #[inline]
+    fn new(src: &'a [u8], pat: &'a [u8]) -> MatchState<'a> {
+        MatchState {
+            src,
+            pat,
+            captures: [CapState {
+                start: 0,
+                len: CAP_UNFINISHED,
+            }; MAX_CAPTURES],
+            num_captures: 0,
+            depth: 0,
+            err: None,
+        }
+    }
+
+    #[cold]
+    fn fail_err(&mut self, msg: String) -> isize {
+        self.err = Some(msg);
+        MATCH_ERR
+    }
+
+    #[cold]
+    fn take_err(&mut self) -> String {
+        self.err
+            .take()
+            .unwrap_or_else(|| "pattern error".to_string())
+    }
+}
+
+/// Searches `src` starting at 0-based byte offset `init` for `pat`.
+pub(crate) fn find_pattern(
+    src: &[u8],
+    pat: &[u8],
+    init: usize,
+) -> Result<Option<MatchResult>, String> {
+    let anchor = !pat.is_empty() && pat[0] == b'^';
+    let pat_start = if anchor { 1 } else { 0 };
+    let mut s = init.min(src.len());
+    let mut ms = MatchState::new(src, pat);
+    loop {
+        ms.num_captures = 0;
+        ms.depth = 0;
+        let res = ms.match_at(s, pat_start);
+        if res >= 0 {
+            let captures = ms.finish_captures()?;
+            return Ok(Some(MatchResult {
+                start: s,
+                end: res as usize,
+                captures,
+            }));
+        }
+        if res == MATCH_ERR {
+            return Err(ms.take_err());
+        }
+        if anchor || s >= src.len() {
+            return Ok(None);
+        }
+        s += 1;
+    }
+}
+
+/// Matches `pat` at exact byte position `pos` (used by `gsub` and `gmatch` helpers).
+pub(crate) fn match_anchored(
+    src: &[u8],
+    pat: &[u8],
+    pos: usize,
+    pat_start: usize,
+) -> Result<Option<MatchResult>, String> {
+    let mut ms = MatchState::new(src, pat);
+    let res = ms.match_at(pos, pat_start);
+    if res >= 0 {
+        let captures = ms.finish_captures()?;
+        return Ok(Some(MatchResult {
+            start: pos,
+            end: res as usize,
+            captures,
+        }));
+    }
+    if res == MATCH_ERR {
+        return Err(ms.take_err());
+    }
+    Ok(None)
+}
+
+/// Stack-first byte sink for zero-allocation `gsub` on typical small strings (`<= 128` bytes).
+pub(crate) struct SmallBytes {
+    stack: [u8; 128],
+    len: usize,
+    heap: Vec<u8>,
+}
+
+impl SmallBytes {
+    #[inline]
+    pub(crate) fn new() -> SmallBytes {
+        SmallBytes {
+            stack: [0u8; 128],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, b: u8) {
+        if self.heap.is_empty() && self.len < 128 {
+            self.stack[self.len] = b;
+            self.len += 1;
+        } else {
+            self.spill_and_push(b);
+        }
+    }
+
+    #[cold]
+    fn spill_and_push(&mut self, b: u8) {
+        if self.heap.is_empty() {
+            self.heap.reserve(self.len + 64);
+            self.heap.extend_from_slice(&self.stack[..self.len]);
+        }
+        self.heap.push(b);
+    }
+
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, s: &[u8]) {
+        let n = s.len();
+        if self.heap.is_empty() && self.len + n <= 128 {
+            let mut i = 0usize;
+            let dst_base = self.len;
+            while i < n {
+                self.stack[dst_base + i] = s[i];
+                i += 1;
+            }
+            self.len = dst_base + n;
+        } else {
+            self.spill_and_extend(s);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_subslice(&mut self, src: &[u8], start: usize, end: usize) {
+        let n = end - start;
+        if self.heap.is_empty() && self.len + n <= 128 {
+            let mut i = 0usize;
+            let dst_base = self.len;
+            while i < n {
+                self.stack[dst_base + i] = src[start + i];
+                i += 1;
+            }
+            self.len = dst_base + n;
+        } else {
+            self.spill_and_extend(&src[start..end]);
+        }
+    }
+
+    #[cold]
+    fn spill_and_extend(&mut self, s: &[u8]) {
+        if self.heap.is_empty() {
+            self.heap.reserve(self.len + s.len() + 64);
+            self.heap.extend_from_slice(&self.stack[..self.len]);
+        }
+        self.heap.extend_from_slice(s);
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.heap.is_empty() {
+            &self.stack[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+}
+
+/// Pre-filter describing a mandatory first-byte predicate for unanchored patterns.
+#[derive(Copy, Clone)]
+enum FirstByteFilter {
+    None,
+    Literal(u8),
+    Class(u16),
+}
+
+fn analyze_first_byte(pat: &[u8], pat_start: usize) -> FirstByteFilter {
+    let mut p = pat_start;
+    while p < pat.len() && pat[p] == b'(' {
+        if p + 1 < pat.len() && pat[p + 1] == b')' {
+            return FirstByteFilter::None;
+        }
+        p += 1;
+    }
+    if p >= pat.len() {
+        return FirstByteFilter::None;
+    }
+    let ch = pat[p];
+    if ch == b'%' {
+        if p + 1 >= pat.len() {
+            return FirstByteFilter::None;
+        }
+        let cl = pat[p + 1];
+        if cl == b'b' || cl == b'f' || (cl >= b'1' && cl <= b'9') {
+            return FirstByteFilter::None;
+        }
+        let ep = p + 2;
+        if ep < pat.len() && matches!(pat[ep], b'*' | b'?' | b'-') {
+            return FirstByteFilter::None;
+        }
+        let m = CLASS_MASK[cl as usize];
+        if m != 0 {
+            FirstByteFilter::Class(m)
+        } else {
+            FirstByteFilter::Literal(cl)
+        }
+    } else if matches!(ch, b'.' | b'[' | b')' | b'$') {
+        FirstByteFilter::None
+    } else {
+        let ep = p + 1;
+        if ep < pat.len() && matches!(pat[ep], b'*' | b'?' | b'-') {
+            return FirstByteFilter::None;
+        }
+        FirstByteFilter::Literal(ch)
+    }
+}
+
+/// Zero-allocation fast path for `string.gsub(s, pat, repl_str, max_s)` writing into a
+/// stack-first [`SmallBytes`] buffer.
+pub(crate) fn gsub_string_into(
+    src: &[u8],
+    pat: &[u8],
+    repl: &[u8],
+    max_s: usize,
+    out: &mut SmallBytes,
+) -> Result<usize, String> {
+    let anchor = !pat.is_empty() && pat[0] == b'^';
+    let pat_start = if anchor { 1 } else { 0 };
+    let filter = if anchor {
+        FirstByteFilter::None
+    } else {
+        analyze_first_byte(pat, pat_start)
+    };
+    let mut src_pos = 0usize;
+    let mut last_match_end: Option<usize> = None;
+    let mut count = 0usize;
+    let mut ms = MatchState::new(src, pat);
+
+    while count < max_s {
+        if src_pos < src.len() {
+            match filter {
+                FirstByteFilter::None => {}
+                FirstByteFilter::Literal(lit) => {
+                    let b = src[src_pos];
+                    if b != lit {
+                        out.push(b);
+                        src_pos += 1;
+                        continue;
+                    }
+                }
+                FirstByteFilter::Class(m) => {
+                    let b = src[src_pos];
+                    let hit = (CHAR_CLASS[b as usize] & (m & 0x7FFF)) != 0;
+                    let ok = if (m & 0x8000) != 0 { !hit } else { hit };
+                    if !ok {
+                        out.push(b);
+                        src_pos += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        ms.num_captures = 0;
+        ms.depth = 0;
+        let res = ms.match_at(src_pos, pat_start);
+        if res >= 0 {
+            let end = res as usize;
+            if last_match_end != Some(end) {
+                count += 1;
+                last_match_end = Some(end);
+                ms.expand_into(src_pos, end, repl, out)?;
+                src_pos = end;
+                if anchor || src_pos > src.len() {
+                    break;
+                }
+                continue;
+            }
+        } else if res == MATCH_ERR {
+            return Err(ms.take_err());
+        }
+        if src_pos < src.len() {
+            out.push(src[src_pos]);
+            src_pos += 1;
+        } else {
+            break;
+        }
+        if anchor {
+            break;
+        }
+    }
+    if src_pos < src.len() {
+        out.push_subslice(src, src_pos, src.len());
+    }
+    Ok(count)
+}
+
+/// Expands a `string.gsub` replacement template (`%0`..`%9`, `%%`) into `out`.
+pub(crate) fn expand_replacement(
+    src: &[u8],
+    m: &MatchResult,
+    repl: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < repl.len() {
+        if repl[i] != b'%' {
+            out.push(repl[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= repl.len() {
+            return Err("invalid use of '%' in replacement string".to_string());
+        }
+        let c = repl[i];
+        i += 1;
+        if c == b'%' {
+            out.push(b'%');
+        } else if c == b'0' {
+            out.extend_from_slice(&src[m.start..m.end]);
+        } else if c >= b'1' && c <= b'9' {
+            let idx = (c - b'1') as usize;
+            if idx == 0 && m.captures.is_empty() {
+                out.extend_from_slice(&src[m.start..m.end]);
+            } else if idx < m.captures.len() {
+                match m.captures[idx] {
+                    CaptureVal::Slice(a, b) => out.extend_from_slice(&src[a..b]),
+                    CaptureVal::Position(p) => out.extend_from_slice(p.to_string().as_bytes()),
+                }
+            } else {
+                return Err(format!("invalid capture index %{}", c as char));
+            }
+        } else {
+            return Err("invalid use of '%' in replacement string".to_string());
+        }
+    }
+    Ok(())
+}
+
+impl<'a> MatchState<'a> {
+    fn finish_captures(&self) -> Result<Vec<CaptureVal>, String> {
+        let mut out = Vec::with_capacity(self.num_captures);
+        for i in 0..self.num_captures {
+            let c = self.captures[i];
+            if c.len == CAP_UNFINISHED {
+                return Err("unfinished capture".to_string());
+            } else if c.len == CAP_POSITION {
+                out.push(CaptureVal::Position(c.start as usize));
+            } else {
+                let st = c.start as usize;
+                out.push(CaptureVal::Slice(st, st + c.len as usize));
+            }
+        }
+        Ok(out)
+    }
+
+    fn expand_into(
+        &self,
+        start: usize,
+        end: usize,
+        repl: &[u8],
+        out: &mut SmallBytes,
+    ) -> Result<(), String> {
+        for i in 0..self.num_captures {
+            if self.captures[i].len == CAP_UNFINISHED {
+                return Err("unfinished capture".to_string());
+            }
+        }
+        let mut i = 0usize;
+        while i < repl.len() {
+            if repl[i] != b'%' {
+                out.push(repl[i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i >= repl.len() {
+                return Err("invalid use of '%' in replacement string".to_string());
+            }
+            let c = repl[i];
+            i += 1;
+            if c == b'%' {
+                out.push(b'%');
+            } else if c == b'0' {
+                out.push_subslice(self.src, start, end);
+            } else if c >= b'1' && c <= b'9' {
+                let idx = (c - b'1') as usize;
+                if idx == 0 && self.num_captures == 0 {
+                    out.push_subslice(self.src, start, end);
+                } else if idx < self.num_captures {
+                    let cap = self.captures[idx];
+                    if cap.len >= 0 {
+                        let st = cap.start as usize;
+                        out.push_subslice(self.src, st, st + cap.len as usize);
+                    } else if cap.len == CAP_POSITION {
+                        out.extend_from_slice((cap.start as usize).to_string().as_bytes());
+                    } else {
+                        return Err("unfinished capture".to_string());
+                    }
+                } else {
+                    return Err(format!("invalid capture index %{}", c as char));
+                }
+            } else {
+                return Err("invalid use of '%' in replacement string".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn match_at(&mut self, mut s: usize, mut p: usize) -> isize {
+        self.depth += 1;
+        if self.depth > MAX_MATCH_DEPTH {
+            self.depth -= 1;
+            return self.fail_err("pattern too complex".to_string());
+        }
+        let plen = self.pat.len();
+        let slen = self.src.len();
+        let res = loop {
+            if p >= plen {
+                break s as isize;
+            }
+            let atom = self.pat[p];
+            if atom == b'(' {
+                if p + 1 < plen && self.pat[p + 1] == b')' {
+                    break self.start_capture(s, p + 2, true);
+                }
+                break self.start_capture(s, p + 1, false);
+            }
+            if atom == b')' {
+                break self.end_capture(s, p + 1);
+            }
+            if atom == b'$' && p + 1 == plen {
+                break if s == slen { s as isize } else { MATCH_NONE };
+            }
+            if atom == b'%' {
+                if p + 1 >= plen {
+                    break self.fail_err("malformed pattern (ends with '%')".to_string());
+                }
+                let next_ch = self.pat[p + 1];
+                if next_ch == b'b' {
+                    let next_s = self.match_balance(s, p + 2);
+                    if next_s < 0 {
+                        break next_s;
+                    }
+                    s = next_s as usize;
+                    p += 4;
+                    continue;
+                }
+                if next_ch == b'f' {
+                    p += 2;
+                    if p >= plen || self.pat[p] != b'[' {
+                        break self.fail_err("missing '[' after '%f' in pattern".to_string());
+                    }
+                    let ep = self.class_end(p);
+                    if ep < 0 {
+                        break ep;
+                    }
+                    let ep_u = ep as usize;
+                    let prev = if s == 0 { 0u8 } else { self.src[s - 1] };
+                    let curr = if s == slen { 0u8 } else { self.src[s] };
+                    if !self.match_bracket_class(prev, p, ep_u - 1)
+                        && self.match_bracket_class(curr, p, ep_u - 1)
+                    {
+                        p = ep_u;
+                        continue;
+                    }
+                    break MATCH_NONE;
+                }
+                if next_ch >= b'0' && next_ch <= b'9' {
+                    let idx = (next_ch - b'0') as usize;
+                    let next_s = self.match_backref(s, idx);
+                    if next_s < 0 {
+                        break next_s;
+                    }
+                    s = next_s as usize;
+                    p += 2;
+                    continue;
+                }
+            }
+
+            // Default pattern item + optional quantifier
+            let ep = if atom == b'%' {
+                p + 2
+            } else if atom == b'[' {
+                let ep_r = self.class_end(p);
+                if ep_r < 0 {
+                    break ep_r;
+                }
+                ep_r as usize
+            } else {
+                p + 1
+            };
+            let matched = if s < slen {
+                let c = self.src[s];
+                if atom == b'%' {
+                    let cl = self.pat[p + 1];
+                    let m = CLASS_MASK[cl as usize];
+                    if m == 0 {
+                        c == cl
+                    } else {
+                        let hit = (CHAR_CLASS[c as usize] & (m & 0x7FFF)) != 0;
+                        if (m & 0x8000) != 0 { !hit } else { hit }
+                    }
+                } else if atom == b'.' {
+                    true
+                } else if atom == b'[' {
+                    self.match_bracket_class(c, p, ep - 1)
+                } else {
+                    c == atom
+                }
+            } else {
+                false
+            };
+            let quant = if ep < plen { self.pat[ep] } else { 0 };
+            if quant == b'+' {
+                if !matched {
+                    break MATCH_NONE;
+                }
+                break self.max_expand(s + 1, p, ep);
+            }
+            if quant == b'*' {
+                break self.max_expand(s, p, ep);
+            }
+            if quant == b'?' {
+                if matched {
+                    let r = self.match_at(s + 1, ep + 1);
+                    if r != MATCH_NONE {
+                        break r;
+                    }
+                }
+                p = ep + 1;
+            } else if quant == b'-' {
+                break self.min_expand(s, p, ep);
+            } else {
+                if !matched {
+                    break MATCH_NONE;
+                }
+                s += 1;
+                p = ep;
+            }
+        };
+        self.depth -= 1;
+        res
+    }
+
+    fn start_capture(&mut self, s: usize, next_p: usize, is_position: bool) -> isize {
+        if self.num_captures >= MAX_CAPTURES {
+            return self.fail_err("too many captures".to_string());
+        }
+        let saved_n = self.num_captures;
+        self.captures[saved_n] = if is_position {
+            CapState {
+                start: (s + 1) as u32,
+                len: CAP_POSITION,
+            }
+        } else {
+            CapState {
+                start: s as u32,
+                len: CAP_UNFINISHED,
+            }
+        };
+        self.num_captures = saved_n + 1;
+        let res = self.match_at(s, next_p);
+        if res < 0 {
+            self.num_captures = saved_n;
+        }
+        res
+    }
+
+    fn end_capture(&mut self, s: usize, next_p: usize) -> isize {
+        let mut idx_scan = self.num_captures;
+        let mut found = usize::MAX;
+        while idx_scan > 0 {
+            idx_scan -= 1;
+            if self.captures[idx_scan].len == CAP_UNFINISHED {
+                found = idx_scan;
+                break;
+            }
+        }
+        if found == usize::MAX {
+            return self.fail_err("invalid pattern capture".to_string());
+        }
+        let saved_cap = self.captures[found];
+        let start = saved_cap.start as usize;
+        self.captures[found] = CapState {
+            start: saved_cap.start,
+            len: (s - start) as i32,
+        };
+        let res = self.match_at(s, next_p);
+        if res < 0 {
+            self.captures[found] = saved_cap;
+        }
+        res
+    }
+
+    fn match_balance(&mut self, s: usize, p: usize) -> isize {
+        if p + 1 >= self.pat.len() {
+            return self.fail_err("malformed pattern (missing arguments to '%b')".to_string());
+        }
+        let open = self.pat[p];
+        let close = self.pat[p + 1];
+        if s >= self.src.len() || self.src[s] != open {
+            return MATCH_NONE;
+        }
+        let mut cont = 1usize;
+        let mut i = s + 1;
+        while i < self.src.len() {
+            if self.src[i] == close {
+                cont -= 1;
+                if cont == 0 {
+                    return (i + 1) as isize;
+                }
+            } else if self.src[i] == open {
+                cont += 1;
+            }
+            i += 1;
+        }
+        MATCH_NONE
+    }
+
+    fn match_backref(&mut self, s: usize, cap_num: usize) -> isize {
+        if cap_num == 0 || cap_num > self.num_captures {
+            return self.fail_err(format!("invalid capture index %{}", cap_num));
+        }
+        let cap = self.captures[cap_num - 1];
+        if cap.len < 0 {
+            return self.fail_err(format!("invalid capture index %{}", cap_num));
+        }
+        let a = cap.start as usize;
+        let len = cap.len as usize;
+        if s + len <= self.src.len() && self.src[s..s + len] == self.src[a..a + len] {
+            (s + len) as isize
+        } else {
+            MATCH_NONE
+        }
+    }
+
+    fn max_expand(&mut self, s: usize, p: usize, ep: usize) -> isize {
+        let slen = self.src.len();
+        let atom = self.pat[p];
+        let mut i = 0usize;
+        if atom == b'%' {
+            let cl = self.pat[p + 1];
+            let m = CLASS_MASK[cl as usize];
+            if m == 0 {
+                while s + i < slen && self.src[s + i] == cl {
+                    i += 1;
+                }
+            } else if (m & 0x8000) == 0 {
+                while s + i < slen && (CHAR_CLASS[self.src[s + i] as usize] & m) != 0 {
+                    i += 1;
+                }
+            } else {
+                let bits = m & 0x7FFF;
+                while s + i < slen && (CHAR_CLASS[self.src[s + i] as usize] & bits) == 0 {
+                    i += 1;
+                }
+            }
+        } else if atom == b'.' {
+            i = slen - s;
+        } else if atom == b'[' {
+            while s + i < slen && self.match_bracket_class(self.src[s + i], p, ep - 1) {
+                i += 1;
+            }
+        } else {
+            while s + i < slen && self.src[s + i] == atom {
+                i += 1;
+            }
+        }
+        loop {
+            let r = self.match_at(s + i, ep + 1);
+            if r != MATCH_NONE {
+                return r;
+            }
+            if i == 0 {
+                return MATCH_NONE;
+            }
+            i -= 1;
+        }
+    }
+
+    fn min_expand(&mut self, mut s: usize, p: usize, ep: usize) -> isize {
+        loop {
+            let r = self.match_at(s, ep + 1);
+            if r != MATCH_NONE {
+                return r;
+            }
+            if s < self.src.len() && self.single_match(self.src[s], p, ep) {
+                s += 1;
+            } else {
+                return MATCH_NONE;
+            }
+        }
+    }
+
+    fn class_end(&mut self, p: usize) -> isize {
+        match self.pat[p] {
+            b'%' => {
+                if p + 1 >= self.pat.len() {
+                    return self.fail_err("malformed pattern (ends with '%')".to_string());
+                }
+                (p + 2) as isize
+            }
+            b'[' => {
+                let mut i = p + 1;
+                if i < self.pat.len() && self.pat[i] == b'^' {
+                    i += 1;
+                }
+                // `]` immediately after `[` or `[^` is a literal character in the set
+                if i < self.pat.len() && self.pat[i] == b']' {
+                    i += 1;
+                }
+                while i < self.pat.len() && self.pat[i] != b']' {
+                    if self.pat[i] == b'%' && i + 1 < self.pat.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i >= self.pat.len() {
+                    return self.fail_err("malformed pattern (missing ']')".to_string());
+                }
+                (i + 1) as isize
+            }
+            _ => (p + 1) as isize,
+        }
+    }
+
+    fn single_match(&self, c: u8, p: usize, ep: usize) -> bool {
+        match self.pat[p] {
+            b'.' => true,
+            b'%' => match_class(c, self.pat[p + 1]),
+            b'[' => self.match_bracket_class(c, p, ep - 1),
+            other => c == other,
+        }
+    }
+
+    fn match_bracket_class(&self, c: u8, p: usize, ec: usize) -> bool {
+        let mut sig = true;
+        let mut i = p + 1;
+        if i < ec && self.pat[i] == b'^' {
+            sig = false;
+            i += 1;
+        }
+        let mut first = true;
+        while i < ec {
+            if self.pat[i] == b'%' && i + 1 < ec {
+                i += 1;
+                if match_class(c, self.pat[i]) {
+                    return sig;
+                }
+                i += 1;
+            } else if i + 2 < ec && self.pat[i + 1] == b'-' {
+                let lo = self.pat[i];
+                let hi = self.pat[i + 2];
+                if lo <= c && c <= hi {
+                    return sig;
+                }
+                i += 3;
+            } else {
+                if self.pat[i] == c {
+                    return sig;
+                }
+                i += 1;
+            }
+            let _ = first;
+            first = false;
+        }
+        !sig
+    }
+}
+
+// 256-entry ASCII character-class bitmask table:
+// a=0x0001 c=0x0002 d=0x0004 g=0x0008 l=0x0010 p=0x0020 s=0x0040 u=0x0080 w=0x0100 x=0x0200
+// z=0x0400
+const CHAR_CLASS: [u16; 256] = [
+    0x0402, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0042, 0x0042, 0x0042,
+    0x0042, 0x0042, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002,
+    0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0002, 0x0040, 0x0028, 0x0028, 0x0028,
+    0x0028, 0x0028, 0x0028, 0x0028, 0x0028, 0x0028, 0x0028, 0x0028, 0x0028, 0x0028, 0x0028, 0x0028,
+    0x030C, 0x030C, 0x030C, 0x030C, 0x030C, 0x030C, 0x030C, 0x030C, 0x030C, 0x030C, 0x0028, 0x0028,
+    0x0028, 0x0028, 0x0028, 0x0028, 0x0028, 0x0389, 0x0389, 0x0389, 0x0389, 0x0389, 0x0389, 0x0189,
+    0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0189,
+    0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0189, 0x0028, 0x0028, 0x0028, 0x0028, 0x0028,
+    0x0028, 0x0319, 0x0319, 0x0319, 0x0319, 0x0319, 0x0319, 0x0119, 0x0119, 0x0119, 0x0119, 0x0119,
+    0x0119, 0x0119, 0x0119, 0x0119, 0x0119, 0x0119, 0x0119, 0x0119, 0x0119, 0x0119, 0x0119, 0x0119,
+    0x0119, 0x0119, 0x0119, 0x0028, 0x0028, 0x0028, 0x0028, 0x0002, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+// Maps Lua pattern class letter (a..z, A..Z) to its CHAR_CLASS bit (plus 0x8000 for uppercase
+// complement).
+const CLASS_MASK: [u16; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x40..0x5F: '@', A..Z, '[', ...
+    0, 0x8001, 0, 0x8002, 0x8004, 0, 0, 0x8008, 0, 0, 0, 0, 0x8010, 0, 0, 0, 0x8020, 0, 0, 0x8040,
+    0, 0x8080, 0, 0x8100, 0x8200, 0, 0x8400, 0, 0, 0, 0, 0, // 0x60..0x7F: '`', a..z, '{', ...
+    0, 0x0001, 0, 0x0002, 0x0004, 0, 0, 0x0008, 0, 0, 0, 0, 0x0010, 0, 0, 0, 0x0020, 0, 0, 0x0040,
+    0, 0x0080, 0, 0x0100, 0x0200, 0, 0x0400, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[inline]
+pub(crate) fn match_class(c: u8, cl: u8) -> bool {
+    let m = CLASS_MASK[cl as usize];
+    if m == 0 {
+        return c == cl;
+    }
+    let hit = (CHAR_CLASS[c as usize] & (m & 0x7FFF)) != 0;
+    if (m & 0x8000) != 0 { !hit } else { hit }
+}

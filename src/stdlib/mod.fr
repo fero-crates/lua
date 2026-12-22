@@ -1,0 +1,325 @@
+//! Lua 5.4 standard library dispatcher and installation modules.
+
+pub(crate) mod base;
+pub(crate) mod coroutine;
+pub(crate) mod math;
+pub(crate) mod os_io;
+pub(crate) mod package;
+pub(crate) mod string;
+pub(crate) mod table;
+pub(crate) mod utf8;
+
+use crate::{
+    error::LuaResult,
+    value::{BuiltinId, GcValue},
+    vm::{NativeOutcome, Vm, VmError, VmResult},
+};
+
+/// Bitmask constants matching [`crate::StdLib`].
+pub(crate) const LIB_BASE: u32 = 1 << 0;
+pub(crate) const LIB_MATH: u32 = 1 << 1;
+pub(crate) const LIB_TABLE: u32 = 1 << 2;
+pub(crate) const LIB_STRING: u32 = 1 << 3;
+pub(crate) const LIB_UTF8: u32 = 1 << 4;
+pub(crate) const LIB_COROUTINE: u32 = 1 << 5;
+pub(crate) const LIB_PACKAGE: u32 = 1 << 6;
+pub(crate) const LIB_OS_TIME: u32 = 1 << 7;
+pub(crate) const LIB_IO: u32 = 1 << 8;
+pub(crate) const LIB_OS: u32 = 1 << 9;
+pub(crate) const LIB_DEBUG: u32 = 1 << 10;
+
+pub(crate) fn install_libs(vm: &mut Vm, mask: u32) -> LuaResult<()> {
+    if (mask & LIB_BASE) != 0 {
+        base::install(vm, (mask & LIB_IO) != 0)?;
+    }
+    if (mask & LIB_MATH) != 0 {
+        math::install(vm)?;
+    }
+    if (mask & LIB_TABLE) != 0 {
+        table::install(vm)?;
+    }
+    if (mask & LIB_STRING) != 0 {
+        string::install(vm)?;
+    }
+    if (mask & LIB_UTF8) != 0 {
+        utf8::install(vm)?;
+    }
+    if (mask & LIB_COROUTINE) != 0 {
+        coroutine::install(vm)?;
+    }
+    if (mask & (LIB_OS_TIME | LIB_OS)) != 0 {
+        os_io::install_os(vm, (mask & LIB_OS) != 0)?;
+    }
+    if (mask & LIB_IO) != 0 {
+        os_io::install_io(vm)?;
+    }
+    if (mask & LIB_DEBUG) != 0 {
+        os_io::install_debug(vm)?;
+    }
+    if (mask & LIB_PACKAGE) != 0 {
+        package::install(vm)?;
+    }
+    Ok(())
+}
+
+/// Helper to register a named built-in function into a Lua table.
+pub(crate) fn set_table_builtin(
+    vm: &mut Vm,
+    table_id: usize,
+    name: &str,
+    id: BuiltinId,
+) -> LuaResult<()> {
+    let key = vm.heap.alloc_str(name)?;
+    let fid = vm.alloc_builtin(id)?;
+    let _ = vm
+        .heap
+        .get_table_mut(table_id)
+        .raw_set(GcValue::Str(key), GcValue::Func(fid));
+    Ok(())
+}
+
+/// Helper to set an arbitrary value field on a table.
+pub(crate) fn set_table_field(
+    vm: &mut Vm,
+    table_id: usize,
+    name: &str,
+    val: GcValue,
+) -> LuaResult<()> {
+    let key = vm.heap.alloc_str(name)?;
+    let _ = vm
+        .heap
+        .get_table_mut(table_id)
+        .raw_set(GcValue::Str(key), val);
+    Ok(())
+}
+
+/// Helper to convert a 1-based Lua index (supporting negative indices) into a 0-based slice offset.
+pub(crate) fn resolve_pos(pos: i64, len: usize) -> i64 {
+    if pos >= 0 {
+        pos
+    } else {
+        (len as i64) + pos + 1
+    }
+}
+
+/// Helper to extract an integer argument or return a standard Lua `bad argument` error.
+pub(crate) fn check_int(vm: &Vm, args: &[GcValue], idx: usize, fn_name: &str) -> VmResult<i64> {
+    let v = args.get(idx).copied().unwrap_or(GcValue::Nil);
+    if let Some(i) = vm.coerce_to_int(v) {
+        return Ok(i);
+    }
+    if matches!(v, GcValue::Float(_)) {
+        return Err(VmError::runtime(
+            format!(
+            "bad argument #{} to '{}' (number has no integer representation)",
+            idx + 1,
+            fn_name
+        ),
+        ));
+    }
+    Err(VmError::runtime(
+        format!(
+        "bad argument #{} to '{}' (number expected, got {})",
+        idx + 1,
+        fn_name,
+        v.type_name()
+    ),
+    ))
+}
+
+/// Helper to extract a float argument or return a standard Lua `bad argument` error.
+pub(crate) fn check_float(vm: &Vm, args: &[GcValue], idx: usize, fn_name: &str) -> VmResult<f64> {
+    let v = args.get(idx).copied().unwrap_or(GcValue::Nil);
+    if let Some(num) = vm.coerce_to_number(v) {
+        if let Some(f) = num.to_float() {
+            return Ok(f);
+        }
+    }
+    Err(VmError::runtime(
+        format!(
+        "bad argument #{} to '{}' (number expected, got {})",
+        idx + 1,
+        fn_name,
+        v.type_name()
+    ),
+    ))
+}
+
+/// Helper to extract a byte string argument (allowing numbers per Lua 5.4 coercion).
+pub(crate) fn check_bytes(
+    vm: &Vm,
+    args: &[GcValue],
+    idx: usize,
+    fn_name: &str,
+) -> VmResult<Vec<u8>> {
+    let v = args.get(idx).copied().unwrap_or(GcValue::Nil);
+    match v {
+        GcValue::Str(id) => Ok(vm.heap.get_string(id).to_vec()),
+        GcValue::Int(_) | GcValue::Float(_) => Ok(vm.primitive_to_bytes(v)),
+        _ => Err(VmError::runtime(
+            format!(
+            "bad argument #{} to '{}' (string expected, got {})",
+            idx + 1,
+            fn_name,
+            v.type_name()
+        ),
+        )),
+    }
+}
+
+/// Helper to extract a table argument.
+pub(crate) fn check_table(args: &[GcValue], idx: usize, fn_name: &str) -> VmResult<usize> {
+    match args.get(idx).copied().unwrap_or(GcValue::Nil) {
+        GcValue::Table(id) => Ok(id),
+        other => Err(VmError::runtime(
+            format!(
+            "bad argument #{} to '{}' (table expected, got {})",
+            idx + 1,
+            fn_name,
+            other.type_name()
+        ),
+        )),
+    }
+}
+
+pub(crate) fn dispatch_builtin(
+    vm: &mut Vm,
+    id: BuiltinId,
+    upvalues: &[GcValue],
+    args: &[GcValue],
+) -> VmResult<NativeOutcome> {
+    match id {
+        BuiltinId::Assert
+        | BuiltinId::CollectGarbage
+        | BuiltinId::Dofile
+        | BuiltinId::Error
+        | BuiltinId::GetMetatable
+        | BuiltinId::Ipairs
+        | BuiltinId::IpairsAux
+        | BuiltinId::Load
+        | BuiltinId::LoadFile
+        | BuiltinId::Next
+        | BuiltinId::Pairs
+        | BuiltinId::Pcall
+        | BuiltinId::Print
+        | BuiltinId::RawEqual
+        | BuiltinId::RawGet
+        | BuiltinId::RawLen
+        | BuiltinId::RawSet
+        | BuiltinId::Select
+        | BuiltinId::SetMetatable
+        | BuiltinId::ToNumber
+        | BuiltinId::ToString
+        | BuiltinId::Type
+        | BuiltinId::Warn
+        | BuiltinId::Xpcall => base::call(vm, id, upvalues, args),
+
+        BuiltinId::MathAbs
+        | BuiltinId::MathAcos
+        | BuiltinId::MathAsin
+        | BuiltinId::MathAtan
+        | BuiltinId::MathCeil
+        | BuiltinId::MathCos
+        | BuiltinId::MathDeg
+        | BuiltinId::MathExp
+        | BuiltinId::MathFloor
+        | BuiltinId::MathFmod
+        | BuiltinId::MathLog
+        | BuiltinId::MathMax
+        | BuiltinId::MathMin
+        | BuiltinId::MathModf
+        | BuiltinId::MathRad
+        | BuiltinId::MathRandom
+        | BuiltinId::MathRandomSeed
+        | BuiltinId::MathSin
+        | BuiltinId::MathSqrt
+        | BuiltinId::MathTan
+        | BuiltinId::MathToInteger
+        | BuiltinId::MathType
+        | BuiltinId::MathUlt => math::call(vm, id, args),
+
+        BuiltinId::TableConcat
+        | BuiltinId::TableInsert
+        | BuiltinId::TableMove
+        | BuiltinId::TablePack
+        | BuiltinId::TableRemove
+        | BuiltinId::TableSort
+        | BuiltinId::TableUnpack => table::call(vm, id, args),
+
+        BuiltinId::StringByte
+        | BuiltinId::StringChar
+        | BuiltinId::StringDump
+        | BuiltinId::StringFind
+        | BuiltinId::StringFormat
+        | BuiltinId::StringGmatch
+        | BuiltinId::StringGmatchIter
+        | BuiltinId::StringGsub
+        | BuiltinId::StringLen
+        | BuiltinId::StringLower
+        | BuiltinId::StringMatch
+        | BuiltinId::StringPack
+        | BuiltinId::StringPackSize
+        | BuiltinId::StringRep
+        | BuiltinId::StringReverse
+        | BuiltinId::StringSub
+        | BuiltinId::StringUnpack
+        | BuiltinId::StringUpper => string::call(vm, id, upvalues, args),
+
+        BuiltinId::Utf8Char
+        | BuiltinId::Utf8Codes
+        | BuiltinId::Utf8CodesIter
+        | BuiltinId::Utf8Codepoint
+        | BuiltinId::Utf8Len
+        | BuiltinId::Utf8Offset => utf8::call(vm, id, upvalues, args),
+
+        BuiltinId::CoroClose
+        | BuiltinId::CoroCreate
+        | BuiltinId::CoroIsYieldable
+        | BuiltinId::CoroResume
+        | BuiltinId::CoroRunning
+        | BuiltinId::CoroStatus
+        | BuiltinId::CoroWrap
+        | BuiltinId::CoroWrapIter
+        | BuiltinId::CoroYield => coroutine::call(vm, id, upvalues, args),
+
+        BuiltinId::Require | BuiltinId::PackageSearchPath => package::call(vm, id, args),
+
+        BuiltinId::OsClock
+        | BuiltinId::OsDate
+        | BuiltinId::OsDifftime
+        | BuiltinId::OsExecute
+        | BuiltinId::OsExit
+        | BuiltinId::OsGetenv
+        | BuiltinId::OsRemove
+        | BuiltinId::OsRename
+        | BuiltinId::OsSetLocale
+        | BuiltinId::OsTime
+        | BuiltinId::OsTmpName
+        | BuiltinId::IoClose
+        | BuiltinId::IoFlush
+        | BuiltinId::IoInput
+        | BuiltinId::IoLines
+        | BuiltinId::IoLinesIter
+        | BuiltinId::IoOpen
+        | BuiltinId::IoOutput
+        | BuiltinId::IoRead
+        | BuiltinId::IoTmpFile
+        | BuiltinId::IoType
+        | BuiltinId::IoWrite
+        | BuiltinId::FileClose
+        | BuiltinId::FileFlush
+        | BuiltinId::FileLines
+        | BuiltinId::FileRead
+        | BuiltinId::FileSeek
+        | BuiltinId::FileSetVBuf
+        | BuiltinId::FileWrite
+        | BuiltinId::DebugGetInfo
+        | BuiltinId::DebugGetMetatable
+        | BuiltinId::DebugGetUpvalue
+        | BuiltinId::DebugSetMetatable
+        | BuiltinId::DebugSetUpvalue
+        | BuiltinId::DebugTraceback
+        | BuiltinId::DebugUpvalueId
+        | BuiltinId::DebugUpvalueJoin => os_io::call(vm, id, upvalues, args),
+    }
+}

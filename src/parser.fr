@@ -1,0 +1,777 @@
+//! Recursive-descent and Pratt parser for Lua 5.4.
+
+use crate::{
+    ast::{
+        BinOp, Expr, ExprKind, FuncBody, LocalAttr, LocalName, Stmt, StmtKind, TableField, UnOp,
+    },
+    error::{LuaError, LuaResult},
+    lexer::{Lexer, Token, TokenKind},
+};
+
+const MAX_PARSE_DEPTH: usize = 200;
+
+/// Parses a Lua 5.4 chunk from raw bytes into a list of statements.
+pub(crate) fn parse_chunk(src: &[u8], source_name: &str) -> LuaResult<Vec<Stmt>> {
+    let tokens = Lexer::new(src, source_name).tokenize()?;
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        source_name: source_name.to_string(),
+        depth: 0,
+    };
+    let stmts = parser.parse_block()?;
+    if parser.peek_kind() != &TokenKind::Eof {
+        return Err(parser.err("unexpected token after chunk".to_string()));
+    }
+    Ok(stmts)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    source_name: String,
+    depth: usize,
+}
+
+impl Parser {
+    fn enter(&mut self) -> LuaResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            return Err(self.err("chunk has too many syntax levels".to_string()));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    fn peek(&self) -> &Token {
+        let idx = self.pos.min(self.tokens.len() - 1);
+        &self.tokens[idx]
+    }
+
+    fn peek_kind(&self) -> &TokenKind {
+        &self.peek().kind
+    }
+
+    fn peek_at_kind(&self, offset: usize) -> &TokenKind {
+        let idx = (self.pos + offset).min(self.tokens.len() - 1);
+        &self.tokens[idx].kind
+    }
+
+    fn current_line(&self) -> u32 {
+        self.peek().line
+    }
+
+    fn bump(&mut self) -> Token {
+        let idx = self.pos.min(self.tokens.len() - 1);
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        self.tokens[idx].clone()
+    }
+
+    fn err(&self, msg: String) -> LuaError {
+        LuaError::syntax(&self.source_name, self.current_line(), msg)
+    }
+
+    fn err_at(&self, line: u32, msg: String) -> LuaError {
+        LuaError::syntax(&self.source_name, line, msg)
+    }
+
+    fn expect(&mut self, expected: &TokenKind, label: &str) -> LuaResult<Token> {
+        if self.peek_kind() == expected {
+            Ok(self.bump())
+        } else {
+            Err(self.err(format!("'{}' expected", label)))
+        }
+    }
+
+    fn expect_ident(&mut self) -> LuaResult<(String, u32)> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Ident(name) => {
+                self.bump();
+                Ok((name, tok.line))
+            }
+            _ => Err(self.err("<name> expected".to_string())),
+        }
+    }
+
+    fn is_block_follow(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::Else
+                | TokenKind::ElseIf
+                | TokenKind::End
+                | TokenKind::Until
+                | TokenKind::Eof
+        )
+    }
+
+    fn parse_block(&mut self) -> LuaResult<Vec<Stmt>> {
+        self.enter()?;
+        let mut stmts = Vec::new();
+        while !self.is_block_follow() {
+            if matches!(self.peek_kind(), TokenKind::Semi) {
+                self.bump();
+                continue;
+            }
+            let is_ret = matches!(self.peek_kind(), TokenKind::Return);
+            let stmt = self.parse_stmt()?;
+            stmts.push(stmt);
+            if is_ret {
+                if matches!(self.peek_kind(), TokenKind::Semi) {
+                    self.bump();
+                }
+                if !self.is_block_follow() {
+                    self.leave();
+                    return Err(self.err("'end' expected after 'return' statement".to_string()));
+                }
+                break;
+            }
+        }
+        self.leave();
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> LuaResult<Stmt> {
+        let line = self.current_line();
+        match self.peek_kind() {
+            TokenKind::Semi => {
+                self.bump();
+                Ok(Stmt {
+                    kind: StmtKind::Block(Vec::new()),
+                    line,
+                })
+            }
+            TokenKind::Do => {
+                self.bump();
+                let body = self.parse_block()?;
+                self.expect(&TokenKind::End, "end")?;
+                Ok(Stmt {
+                    kind: StmtKind::Block(body),
+                    line,
+                })
+            }
+            TokenKind::While => {
+                self.bump();
+                let cond = self.parse_expr(0)?;
+                self.expect(&TokenKind::Do, "do")?;
+                let body = self.parse_block()?;
+                self.expect(&TokenKind::End, "end")?;
+                Ok(Stmt {
+                    kind: StmtKind::While { cond, body },
+                    line,
+                })
+            }
+            TokenKind::Repeat => {
+                self.bump();
+                let body = self.parse_block()?;
+                self.expect(&TokenKind::Until, "until")?;
+                let cond = self.parse_expr(0)?;
+                Ok(Stmt {
+                    kind: StmtKind::Repeat { body, cond },
+                    line,
+                })
+            }
+            TokenKind::If => self.parse_if_stmt(),
+            TokenKind::For => self.parse_for_stmt(),
+            TokenKind::Function => self.parse_func_decl(),
+            TokenKind::Local => self.parse_local_stmt(),
+            TokenKind::Return => self.parse_return_stmt(),
+            TokenKind::Break => {
+                self.bump();
+                Ok(Stmt {
+                    kind: StmtKind::Break,
+                    line,
+                })
+            }
+            TokenKind::ColonColon => {
+                self.bump();
+                let (name, _) = self.expect_ident()?;
+                self.expect(&TokenKind::ColonColon, "::")?;
+                Ok(Stmt {
+                    kind: StmtKind::Label(name),
+                    line,
+                })
+            }
+            TokenKind::Goto => {
+                self.bump();
+                let (name, _) = self.expect_ident()?;
+                Ok(Stmt {
+                    kind: StmtKind::Goto(name),
+                    line,
+                })
+            }
+            _ => self.parse_expr_or_assign_stmt(),
+        }
+    }
+
+    fn parse_if_stmt(&mut self) -> LuaResult<Stmt> {
+        let line = self.current_line();
+        self.expect(&TokenKind::If, "if")?;
+        let mut branches = Vec::new();
+        let cond = self.parse_expr(0)?;
+        self.expect(&TokenKind::Then, "then")?;
+        let body = self.parse_block()?;
+        branches.push((cond, body));
+
+        while matches!(self.peek_kind(), TokenKind::ElseIf) {
+            self.bump();
+            let c = self.parse_expr(0)?;
+            self.expect(&TokenKind::Then, "then")?;
+            let b = self.parse_block()?;
+            branches.push((c, b));
+        }
+
+        let else_body = if matches!(self.peek_kind(), TokenKind::Else) {
+            self.bump();
+            Some(self.parse_block()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::End, "end")?;
+        Ok(Stmt {
+            kind: StmtKind::If {
+                branches,
+                else_body,
+            },
+            line,
+        })
+    }
+
+    fn parse_for_stmt(&mut self) -> LuaResult<Stmt> {
+        let line = self.current_line();
+        self.expect(&TokenKind::For, "for")?;
+        let (first_var, _) = self.expect_ident()?;
+        if matches!(self.peek_kind(), TokenKind::Assign) {
+            self.bump();
+            let start = self.parse_expr(0)?;
+            self.expect(&TokenKind::Comma, ",")?;
+            let limit = self.parse_expr(0)?;
+            let step = if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                Some(self.parse_expr(0)?)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::Do, "do")?;
+            let body = self.parse_block()?;
+            self.expect(&TokenKind::End, "end")?;
+            Ok(Stmt {
+                kind: StmtKind::ForNum {
+                    var: first_var,
+                    start,
+                    limit,
+                    step,
+                    body,
+                },
+                line,
+            })
+        } else {
+            let mut vars = vec![first_var];
+            while matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                let (v, _) = self.expect_ident()?;
+                vars.push(v);
+            }
+            self.expect(&TokenKind::In, "in")?;
+            let iters = self.parse_expr_list()?;
+            self.expect(&TokenKind::Do, "do")?;
+            let body = self.parse_block()?;
+            self.expect(&TokenKind::End, "end")?;
+            Ok(Stmt {
+                kind: StmtKind::ForIn { vars, iters, body },
+                line,
+            })
+        }
+    }
+
+    fn parse_func_decl(&mut self) -> LuaResult<Stmt> {
+        let line = self.current_line();
+        self.expect(&TokenKind::Function, "function")?;
+        let (base_name, base_line) = self.expect_ident()?;
+        let mut target = Expr {
+            kind: ExprKind::Var(base_name),
+            line: base_line,
+        };
+        while matches!(self.peek_kind(), TokenKind::Dot) {
+            self.bump();
+            let (field, fline) = self.expect_ident()?;
+            target = Expr {
+                kind: ExprKind::Field {
+                    table: Box::new(target),
+                    name: field,
+                },
+                line: fline,
+            };
+        }
+        let is_method = if matches!(self.peek_kind(), TokenKind::Colon) {
+            self.bump();
+            let (method, mline) = self.expect_ident()?;
+            target = Expr {
+                kind: ExprKind::Field {
+                    table: Box::new(target),
+                    name: method,
+                },
+                line: mline,
+            };
+            true
+        } else {
+            false
+        };
+        let mut body = self.parse_func_body(line)?;
+        if is_method {
+            body.params.insert(0, "self".to_string());
+        }
+        Ok(Stmt {
+            kind: StmtKind::FuncDecl { target, body },
+            line,
+        })
+    }
+
+    fn parse_local_stmt(&mut self) -> LuaResult<Stmt> {
+        let line = self.current_line();
+        self.expect(&TokenKind::Local, "local")?;
+        if matches!(self.peek_kind(), TokenKind::Function) {
+            self.bump();
+            let (name, _) = self.expect_ident()?;
+            let body = self.parse_func_body(line)?;
+            return Ok(Stmt {
+                kind: StmtKind::LocalFunc { name, body },
+                line,
+            });
+        }
+        let mut names = Vec::new();
+        loop {
+            let (name, _) = self.expect_ident()?;
+            let attr = self.parse_local_attr()?;
+            names.push(LocalName { name, attr });
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let values = if matches!(self.peek_kind(), TokenKind::Assign) {
+            self.bump();
+            self.parse_expr_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt {
+            kind: StmtKind::Local { names, values },
+            line,
+        })
+    }
+
+    fn parse_local_attr(&mut self) -> LuaResult<LocalAttr> {
+        if !matches!(self.peek_kind(), TokenKind::Lt) {
+            return Ok(LocalAttr::None);
+        }
+        self.bump();
+        let (attr_name, aline) = self.expect_ident()?;
+        self.expect(&TokenKind::Gt, ">")?;
+        match attr_name.as_str() {
+            "const" => Ok(LocalAttr::Const),
+            "close" => Ok(LocalAttr::Close),
+            _ => Err(self.err_at(aline, format!("unknown attribute '{}'", attr_name))),
+        }
+    }
+
+    fn parse_return_stmt(&mut self) -> LuaResult<Stmt> {
+        let line = self.current_line();
+        self.expect(&TokenKind::Return, "return")?;
+        let values = if self.is_block_follow() || matches!(self.peek_kind(), TokenKind::Semi) {
+            Vec::new()
+        } else {
+            self.parse_expr_list()?
+        };
+        Ok(Stmt {
+            kind: StmtKind::Return(values),
+            line,
+        })
+    }
+
+    fn parse_expr_or_assign_stmt(&mut self) -> LuaResult<Stmt> {
+        let line = self.current_line();
+        let first = self.parse_suffixed_expr()?;
+        if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::Assign) {
+            if !is_lvalue(&first) {
+                return Err(self.err_at(
+                    first.line,
+                    "syntax error: invalid assignment target".to_string(),
+                ));
+            }
+            let mut targets = vec![first];
+            while matches!(self.peek_kind(), TokenKind::Comma) {
+                self.bump();
+                let target = self.parse_suffixed_expr()?;
+                if !is_lvalue(&target) {
+                    return Err(self.err_at(
+                        target.line,
+                        "syntax error: invalid assignment target".to_string(),
+                    ));
+                }
+                targets.push(target);
+            }
+            self.expect(&TokenKind::Assign, "=")?;
+            let values = self.parse_expr_list()?;
+            Ok(Stmt {
+                kind: StmtKind::Assign { targets, values },
+                line,
+            })
+        } else if matches!(
+            first.kind,
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. }
+        ) {
+            Ok(Stmt {
+                kind: StmtKind::Call(first),
+                line,
+            })
+        } else {
+            Err(self.err_at(
+                line,
+                "syntax error: unexpected expression statement".to_string(),
+            ))
+        }
+    }
+
+    fn parse_func_body(&mut self, line: u32) -> LuaResult<FuncBody> {
+        self.expect(&TokenKind::LParen, "(")?;
+        let mut params = Vec::new();
+        let mut is_vararg = false;
+        if !matches!(self.peek_kind(), TokenKind::RParen) {
+            loop {
+                if matches!(self.peek_kind(), TokenKind::DotDotDot) {
+                    self.bump();
+                    is_vararg = true;
+                    break;
+                }
+                let (p, _) = self.expect_ident()?;
+                params.push(p);
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen, ")")?;
+        let body = self.parse_block()?;
+        self.expect(&TokenKind::End, "end")?;
+        Ok(FuncBody {
+            params,
+            is_vararg,
+            body,
+            line,
+        })
+    }
+
+    fn parse_expr_list(&mut self) -> LuaResult<Vec<Expr>> {
+        let mut list = vec![self.parse_expr(0)?];
+        while matches!(self.peek_kind(), TokenKind::Comma) {
+            self.bump();
+            list.push(self.parse_expr(0)?);
+        }
+        Ok(list)
+    }
+
+    fn parse_expr(&mut self, min_bp: u8) -> LuaResult<Expr> {
+        self.enter()?;
+        let mut lhs = self.parse_unary_or_simple()?;
+        loop {
+            let Some((op, l_bp, r_bp)) = infix_op(self.peek_kind()) else {
+                break;
+            };
+            if l_bp < min_bp {
+                break;
+            }
+            let op_line = self.current_line();
+            self.bump();
+            let rhs = self.parse_expr(r_bp)?;
+            lhs = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    left: Box::new(lhs),
+                    right: Box::new(rhs),
+                },
+                line: op_line,
+            };
+        }
+        self.leave();
+        Ok(lhs)
+    }
+
+    fn parse_unary_or_simple(&mut self) -> LuaResult<Expr> {
+        let line = self.current_line();
+        if let Some(uop) = prefix_op(self.peek_kind()) {
+            self.bump();
+            // Lua 5.4 unary operator precedence is 22 (higher than * / // %, lower than ^ = 24)
+            let expr = self.parse_expr(22)?;
+            return Ok(Expr {
+                kind: ExprKind::Unary {
+                    op: uop,
+                    expr: Box::new(expr),
+                },
+                line,
+            });
+        }
+        self.parse_simple_expr()
+    }
+
+    fn parse_simple_expr(&mut self) -> LuaResult<Expr> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Nil => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Nil,
+                    line: tok.line,
+                })
+            }
+            TokenKind::True => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Bool(true),
+                    line: tok.line,
+                })
+            }
+            TokenKind::False => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Bool(false),
+                    line: tok.line,
+                })
+            }
+            TokenKind::Int(v) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Int(v),
+                    line: tok.line,
+                })
+            }
+            TokenKind::Float(v) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Float(v),
+                    line: tok.line,
+                })
+            }
+            TokenKind::Str(bytes) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Str(bytes),
+                    line: tok.line,
+                })
+            }
+            TokenKind::DotDotDot => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Vararg,
+                    line: tok.line,
+                })
+            }
+            TokenKind::LBrace => self.parse_table_ctor(),
+            TokenKind::Function => {
+                self.bump();
+                let body = self.parse_func_body(tok.line)?;
+                Ok(Expr {
+                    kind: ExprKind::Func(body),
+                    line: tok.line,
+                })
+            }
+            _ => self.parse_suffixed_expr(),
+        }
+    }
+
+    fn parse_primary_expr(&mut self) -> LuaResult<Expr> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::LParen => {
+                self.bump();
+                let inner = self.parse_expr(0)?;
+                self.expect(&TokenKind::RParen, ")")?;
+                Ok(Expr {
+                    kind: ExprKind::Paren(Box::new(inner)),
+                    line: tok.line,
+                })
+            }
+            TokenKind::Ident(name) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Var(name),
+                    line: tok.line,
+                })
+            }
+            _ => Err(self.err("unexpected symbol near expression".to_string())),
+        }
+    }
+
+    fn parse_suffixed_expr(&mut self) -> LuaResult<Expr> {
+        let mut expr = self.parse_primary_expr()?;
+        loop {
+            let line = self.current_line();
+            match self.peek_kind() {
+                TokenKind::Dot => {
+                    self.bump();
+                    let (name, _) = self.expect_ident()?;
+                    expr = Expr {
+                        kind: ExprKind::Field {
+                            table: Box::new(expr),
+                            name,
+                        },
+                        line,
+                    };
+                }
+                TokenKind::LBracket => {
+                    self.bump();
+                    let key = self.parse_expr(0)?;
+                    self.expect(&TokenKind::RBracket, "]")?;
+                    expr = Expr {
+                        kind: ExprKind::Index {
+                            table: Box::new(expr),
+                            key: Box::new(key),
+                        },
+                        line,
+                    };
+                }
+                TokenKind::Colon => {
+                    self.bump();
+                    let (method, _) = self.expect_ident()?;
+                    let args = self.parse_call_args()?;
+                    expr = Expr {
+                        kind: ExprKind::MethodCall {
+                            obj: Box::new(expr),
+                            method,
+                            args,
+                        },
+                        line,
+                    };
+                }
+                TokenKind::LParen | TokenKind::LBrace | TokenKind::Str(_) => {
+                    let args = self.parse_call_args()?;
+                    expr = Expr {
+                        kind: ExprKind::Call {
+                            func: Box::new(expr),
+                            args,
+                        },
+                        line,
+                    };
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_call_args(&mut self) -> LuaResult<Vec<Expr>> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::LParen => {
+                self.bump();
+                let args = if matches!(self.peek_kind(), TokenKind::RParen) {
+                    Vec::new()
+                } else {
+                    self.parse_expr_list()?
+                };
+                self.expect(&TokenKind::RParen, ")")?;
+                Ok(args)
+            }
+            TokenKind::LBrace => {
+                let tbl = self.parse_table_ctor()?;
+                Ok(vec![tbl])
+            }
+            TokenKind::Str(bytes) => {
+                self.bump();
+                Ok(vec![Expr {
+                    kind: ExprKind::Str(bytes),
+                    line: tok.line,
+                }])
+            }
+            _ => Err(self.err("function arguments expected".to_string())),
+        }
+    }
+
+    fn parse_table_ctor(&mut self) -> LuaResult<Expr> {
+        let line = self.current_line();
+        self.expect(&TokenKind::LBrace, "{")?;
+        let mut fields = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::RBrace) {
+            if matches!(self.peek_kind(), TokenKind::LBracket) {
+                self.bump();
+                let key = self.parse_expr(0)?;
+                self.expect(&TokenKind::RBracket, "]")?;
+                self.expect(&TokenKind::Assign, "=")?;
+                let value = self.parse_expr(0)?;
+                fields.push(TableField::Indexed { key, value });
+            } else if matches!(self.peek_kind(), TokenKind::Ident(_))
+                && matches!(self.peek_at_kind(1), TokenKind::Assign)
+            {
+                let (name, _) = self.expect_ident()?;
+                self.bump(); // `=`
+                let value = self.parse_expr(0)?;
+                fields.push(TableField::Named { name, value });
+            } else {
+                let expr = self.parse_expr(0)?;
+                fields.push(TableField::Array(expr));
+            }
+            if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::Semi) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "}")?;
+        Ok(Expr {
+            kind: ExprKind::Table(fields),
+            line,
+        })
+    }
+}
+
+fn is_lvalue(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Var(_) | ExprKind::Field { .. } | ExprKind::Index { .. }
+    )
+}
+
+fn prefix_op(kind: &TokenKind) -> Option<UnOp> {
+    match kind {
+        TokenKind::Minus => Some(UnOp::Neg),
+        TokenKind::Not => Some(UnOp::Not),
+        TokenKind::Hash => Some(UnOp::Len),
+        TokenKind::Tilde => Some(UnOp::BitNot),
+        _ => None,
+    }
+}
+
+fn infix_op(kind: &TokenKind) -> Option<(BinOp, u8, u8)> {
+    match kind {
+        TokenKind::Or => Some((BinOp::Or, 1, 2)),
+        TokenKind::And => Some((BinOp::And, 3, 4)),
+        TokenKind::Lt => Some((BinOp::Lt, 5, 6)),
+        TokenKind::Gt => Some((BinOp::Gt, 5, 6)),
+        TokenKind::LtEq => Some((BinOp::Le, 5, 6)),
+        TokenKind::GtEq => Some((BinOp::Ge, 5, 6)),
+        TokenKind::TildeEq => Some((BinOp::Ne, 5, 6)),
+        TokenKind::EqEq => Some((BinOp::Eq, 5, 6)),
+        TokenKind::Pipe => Some((BinOp::BitOr, 7, 8)),
+        TokenKind::Tilde => Some((BinOp::BitXor, 9, 10)),
+        TokenKind::Amp => Some((BinOp::BitAnd, 11, 12)),
+        TokenKind::Shl => Some((BinOp::Shl, 13, 14)),
+        TokenKind::Shr => Some((BinOp::Shr, 13, 14)),
+        TokenKind::DotDot => Some((BinOp::Concat, 16, 15)), // right-associative
+        TokenKind::Plus => Some((BinOp::Add, 17, 18)),
+        TokenKind::Minus => Some((BinOp::Sub, 17, 18)),
+        TokenKind::Star => Some((BinOp::Mul, 19, 20)),
+        TokenKind::Slash => Some((BinOp::Div, 19, 20)),
+        TokenKind::SlashSlash => Some((BinOp::IDiv, 19, 20)),
+        TokenKind::Percent => Some((BinOp::Mod, 19, 20)),
+        TokenKind::Caret => Some((BinOp::Pow, 24, 23)), // right-associative, higher than unary
+        _ => None,
+    }
+}

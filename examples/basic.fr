@@ -1,0 +1,48 @@
+//! Minimal example demonstrating Lua evaluation, host functions, tables, and
+//! sandbox instruction limits.
+
+use lua::prelude::*;
+
+fn main() -> LuaResult<()> {
+    let mut vm = Lua::new()?;
+    vm.set_instruction_limit(Some(100_000));
+
+    // 1. Evaluate a Lua expression
+    let sum = vm.eval("1 + 2 * 3")?;
+    println!("1 + 2 * 3 = {}", sum);
+
+    // 2. Register a Fero host function and call it from Lua
+    vm.set_function("greet", |ctx| {
+        let name = ctx.arg_str(0)?;
+        Ok(vec![Value::from(format!("Hello, {}!", name))])
+    })?;
+    let msg = vm.eval("greet('Fero')")?;
+    println!("{}", msg);
+
+    // 3. Define a Lua function and invoke it from Fero
+    vm.exec(
+        r#"
+        function fib(n)
+            if n < 2 then return n end
+            return fib(n - 1) + fib(n - 2)
+        end
+        "#,
+    )?;
+    let fib_fn = vm.get_global("fib")?.as_function().expect("fib").clone();
+    let fib10 = vm.call(&fib_fn, &[Value::from(10)])?;
+    println!("fib(10) = {}", fib10[0]);
+
+    // 4. Pass a table between Fero and Lua
+    let cfg = vm.create_table()?;
+    vm.table_set(&cfg, Value::from("width"), Value::from(1280))?;
+    vm.table_set(&cfg, Value::from("height"), Value::from(720))?;
+    vm.set_global("config", Value::Table(cfg))?;
+    let pixels = vm.eval("config.width * config.height")?;
+    println!("pixels = {}", pixels);
+
+    // 5. Sandbox stops infinite loops safely
+    let err = vm.exec("while true do end");
+    println!("infinite loop -> {:?}", err);
+
+    Ok(())
+}

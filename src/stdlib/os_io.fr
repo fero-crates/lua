@@ -1,0 +1,1203 @@
+//! Opt-in `os` (time-only and full), `io`, and `debug` standard libraries.
+//! All platform-specific operations are isolated behind whole-function `#[cfg]` helpers
+//! so `js-wasm32` builds cleanly.
+
+use std::{cell::RefCell, fmt::Write as _, rc::Rc};
+
+use crate::{
+    error::LuaResult,
+    stdlib::{check_bytes, check_int, set_table_builtin, set_table_field},
+    value::{BuiltinId, GcValue, LuaUserData},
+    vm::{NativeOutcome, Vm, VmError, VmResult},
+};
+
+pub(crate) fn install_os(vm: &mut Vm, full_os: bool) -> LuaResult<()> {
+    let tbl = vm.heap.alloc_table(0, 12)?;
+    set_table_builtin(vm, tbl, "clock", BuiltinId::OsClock)?;
+    set_table_builtin(vm, tbl, "difftime", BuiltinId::OsDifftime)?;
+    set_table_builtin(vm, tbl, "time", BuiltinId::OsTime)?;
+    set_table_builtin(vm, tbl, "date", BuiltinId::OsDate)?;
+    if full_os {
+        set_table_builtin(vm, tbl, "getenv", BuiltinId::OsGetenv)?;
+        set_table_builtin(vm, tbl, "remove", BuiltinId::OsRemove)?;
+        set_table_builtin(vm, tbl, "rename", BuiltinId::OsRename)?;
+        set_table_builtin(vm, tbl, "execute", BuiltinId::OsExecute)?;
+        set_table_builtin(vm, tbl, "exit", BuiltinId::OsExit)?;
+        set_table_builtin(vm, tbl, "setlocale", BuiltinId::OsSetLocale)?;
+        set_table_builtin(vm, tbl, "tmpname", BuiltinId::OsTmpName)?;
+    }
+    let g = vm.globals;
+    set_table_field(vm, g, "os", GcValue::Table(tbl))?;
+    Ok(())
+}
+
+pub(crate) fn install_io(vm: &mut Vm) -> LuaResult<()> {
+    let tbl = vm.heap.alloc_table(0, 12)?;
+    let fns = [
+        ("open", BuiltinId::IoOpen),
+        ("close", BuiltinId::IoClose),
+        ("flush", BuiltinId::IoFlush),
+        ("read", BuiltinId::IoRead),
+        ("write", BuiltinId::IoWrite),
+        ("lines", BuiltinId::IoLines),
+        ("type", BuiltinId::IoType),
+    ];
+    for (name, id) in fns {
+        set_table_builtin(vm, tbl, name, id)?;
+    }
+
+    // Metatable for Lua file handle userdata
+    let fmt = vm.heap.alloc_table(0, 10)?;
+    let fmethods = vm.heap.alloc_table(0, 10)?;
+    set_table_builtin(vm, fmethods, "read", BuiltinId::FileRead)?;
+    set_table_builtin(vm, fmethods, "write", BuiltinId::FileWrite)?;
+    set_table_builtin(vm, fmethods, "close", BuiltinId::FileClose)?;
+    set_table_builtin(vm, fmethods, "flush", BuiltinId::FileFlush)?;
+    set_table_builtin(vm, fmethods, "seek", BuiltinId::FileSeek)?;
+    set_table_builtin(vm, fmethods, "lines", BuiltinId::FileLines)?;
+    set_table_field(vm, fmt, "__index", GcValue::Table(fmethods))?;
+    set_table_builtin(vm, fmt, "__close", BuiltinId::FileClose)?;
+    let fname = vm.heap.alloc_str("FILE*")?;
+    set_table_field(vm, fmt, "__name", GcValue::Str(fname))?;
+    vm.file_mt = Some(fmt);
+
+    // Standard stream handles `io.stdin`, `io.stdout`, `io.stderr`
+    let stdin_ud = alloc_std_stream(vm, fmt)?;
+    let stdout_ud = alloc_std_stream(vm, fmt)?;
+    let stderr_ud = alloc_std_stream(vm, fmt)?;
+    set_table_field(vm, tbl, "stdin", GcValue::UserData(stdin_ud))?;
+    set_table_field(vm, tbl, "stdout", GcValue::UserData(stdout_ud))?;
+    set_table_field(vm, tbl, "stderr", GcValue::UserData(stderr_ud))?;
+
+    let g = vm.globals;
+    set_table_field(vm, g, "io", GcValue::Table(tbl))?;
+    Ok(())
+}
+
+fn alloc_std_stream(vm: &mut Vm, fmt: usize) -> LuaResult<usize> {
+    let ud = LuaUserData {
+        type_name: "FILE*".to_string(),
+        data: Rc::new(RefCell::new(0u8)),
+        metatable: Some(fmt),
+        user_values: Vec::new(),
+    };
+    vm.heap.alloc_userdata(ud)
+}
+
+pub(crate) fn install_debug(vm: &mut Vm) -> LuaResult<()> {
+    let tbl = vm.heap.alloc_table(0, 8)?;
+    set_table_builtin(vm, tbl, "traceback", BuiltinId::DebugTraceback)?;
+    set_table_builtin(vm, tbl, "getmetatable", BuiltinId::DebugGetMetatable)?;
+    set_table_builtin(vm, tbl, "setmetatable", BuiltinId::DebugSetMetatable)?;
+    set_table_builtin(vm, tbl, "getinfo", BuiltinId::DebugGetInfo)?;
+    set_table_builtin(vm, tbl, "getupvalue", BuiltinId::DebugGetUpvalue)?;
+    set_table_builtin(vm, tbl, "setupvalue", BuiltinId::DebugSetUpvalue)?;
+    set_table_builtin(vm, tbl, "upvalueid", BuiltinId::DebugUpvalueId)?;
+    set_table_builtin(vm, tbl, "upvaluejoin", BuiltinId::DebugUpvalueJoin)?;
+    let g = vm.globals;
+    set_table_field(vm, g, "debug", GcValue::Table(tbl))?;
+    Ok(())
+}
+
+pub(crate) fn call(
+    vm: &mut Vm,
+    id: BuiltinId,
+    _upvalues: &[GcValue],
+    args: &[GcValue],
+) -> VmResult<NativeOutcome> {
+    match id {
+        BuiltinId::OsClock => Ok(NativeOutcome::Return(
+            vec![GcValue::Float(
+            vm.clock_anchor.elapsed_secs(),
+        )],
+        )),
+        BuiltinId::OsDifftime => {
+            let t2 = check_int(vm, args, 0, "difftime")? as f64;
+            let t1 = if args.len() >= 2 && !args[1].is_nil() {
+                check_int(vm, args, 1, "difftime")? as f64
+            } else {
+                0.0
+            };
+            Ok(NativeOutcome::Return(vec![GcValue::Float(t2 - t1)]))
+        }
+        BuiltinId::OsTime => os_time_impl(vm, args),
+        BuiltinId::OsDate => os_date_impl(vm, args),
+        BuiltinId::OsGetenv => os_getenv_impl(vm, args),
+        BuiltinId::OsRemove => os_remove_impl(vm, args),
+        BuiltinId::OsRename => os_rename_impl(vm, args),
+        BuiltinId::OsExecute => os_execute_impl(vm, args),
+        BuiltinId::OsExit => os_exit_impl(vm, args),
+        BuiltinId::OsSetLocale => {
+            let s = vm.heap.alloc_str("C").map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(s)]))
+        }
+        BuiltinId::OsTmpName => os_tmpname_impl(vm),
+
+        BuiltinId::IoOpen => io_open_impl(vm, args),
+        BuiltinId::IoClose => Ok(NativeOutcome::Return(vec![GcValue::Bool(true)])),
+        BuiltinId::IoFlush => Ok(NativeOutcome::Return(vec![GcValue::Bool(true)])),
+        BuiltinId::IoRead => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+        BuiltinId::IoWrite => {
+            for i in 0..args.len() {
+                let bytes = check_bytes(vm, args, i, "write")?;
+                let text = String::from_utf8_lossy(&bytes);
+                print!("{}", text);
+            }
+            Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
+        }
+        BuiltinId::IoLines => io_lines_impl(vm, args),
+        BuiltinId::IoType => io_type_impl(vm, args),
+        BuiltinId::FileRead => file_read_impl(vm, args),
+        BuiltinId::FileWrite => file_write_impl(vm, args),
+        BuiltinId::FileClose => file_close_impl(vm, args),
+        BuiltinId::FileFlush => file_flush_impl(vm, args),
+        BuiltinId::FileSeek => file_seek_impl(vm, args),
+        BuiltinId::FileLines => file_lines_impl(vm, args),
+
+        BuiltinId::DebugTraceback => {
+            let mut idx = 0usize;
+            let tid = if let Some(GcValue::Thread(t)) = args.first().copied() {
+                idx = 1;
+                t
+            } else {
+                vm.current_thread
+            };
+            let msg_prefix = match args.get(idx).copied() {
+                None | Some(GcValue::Nil) => None,
+                Some(GcValue::Str(sid)) => {
+                    Some(String::from_utf8_lossy(vm.heap.get_string(sid)).to_string())
+                }
+                Some(GcValue::Int(_)) | Some(GcValue::Float(_)) => {
+                    Some(String::from_utf8_lossy(&vm.primitive_to_bytes(args[idx])).to_string())
+                }
+                Some(other) => return Ok(NativeOutcome::Return(vec![other])),
+            };
+            let level = if args.len() > idx + 1 && !args[idx + 1].is_nil() {
+                check_int(vm, args, idx + 1, "traceback")?.max(0) as usize
+            } else {
+                0
+            };
+            let tb = vm.format_traceback(tid, level);
+            let full = if let Some(p) = msg_prefix {
+                format!("{}\n{}", p, tb)
+            } else {
+                tb
+            };
+            let sid = vm.heap.alloc_str(&full).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::DebugGetMetatable => {
+            let Some(&v) = args.first() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'getmetatable' (value expected)".to_string(),
+                ));
+            };
+            let res = vm.get_metatable(v).map_or(GcValue::Nil, GcValue::Table);
+            Ok(NativeOutcome::Return(vec![res]))
+        }
+        BuiltinId::DebugSetMetatable => {
+            if args.len() < 2 {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'setmetatable' (nil or table expected)".to_string(),
+                ));
+            }
+            let new_mt = match args[1] {
+                GcValue::Nil => None,
+                GcValue::Table(mt) => Some(mt),
+                other => {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #2 to 'setmetatable' (nil or table expected, got {})",
+                        other.type_name()
+                    ),
+                    ));
+                }
+            };
+            match args[0] {
+                GcValue::Table(id) => vm.heap.get_table_mut(id).metatable = new_mt,
+                GcValue::UserData(id) => vm.heap.get_userdata_mut(id).metatable = new_mt,
+                GcValue::Nil => vm.type_mts.nil_mt = new_mt,
+                GcValue::Bool(_) => vm.type_mts.bool_mt = new_mt,
+                GcValue::Int(_) | GcValue::Float(_) => vm.type_mts.number_mt = new_mt,
+                GcValue::Str(_) => vm.type_mts.string_mt = new_mt,
+                GcValue::Func(_) => vm.type_mts.func_mt = new_mt,
+                GcValue::Thread(_) => vm.type_mts.thread_mt = new_mt,
+            }
+            Ok(NativeOutcome::Return(vec![args[0]]))
+        }
+        BuiltinId::DebugGetInfo => debug_getinfo_impl(vm, args),
+        BuiltinId::DebugGetUpvalue => {
+            let Some(GcValue::Func(fid)) = args.first().copied() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'getupvalue' (function expected)".to_string(),
+                ));
+            };
+            let n = check_int(vm, args, 1, "getupvalue")?;
+            if n < 1 {
+                return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+            }
+            let idx = (n - 1) as usize;
+            let info = match vm.heap.get_func(fid) {
+                crate::value::LuaFunc::Closure(c) => {
+                    if idx < c.upvalues.len() {
+                        let name = c.proto.upvalue_names.get(idx).cloned().unwrap_or_default();
+                        Some((name, c.upvalues[idx]))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((name, uv_id)) = info {
+                let val = match vm.heap.get_upvalue(uv_id) {
+                    crate::value::Upvalue::Closed(v) => v,
+                    crate::value::Upvalue::Open {
+                        thread_id,
+                        stack_idx,
+                    } => vm.heap.get_thread(thread_id).stack[stack_idx],
+                };
+                let nsid = vm.heap.alloc_str(&name).map_err(VmError::from_lua_error)?;
+                Ok(NativeOutcome::Return(vec![GcValue::Str(nsid), val]))
+            } else {
+                Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+            }
+        }
+        BuiltinId::DebugSetUpvalue => {
+            let Some(GcValue::Func(fid)) = args.first().copied() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'setupvalue' (function expected)".to_string(),
+                ));
+            };
+            let n = check_int(vm, args, 1, "setupvalue")?;
+            let new_val = args.get(2).copied().unwrap_or(GcValue::Nil);
+            if n < 1 {
+                return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+            }
+            let idx = (n - 1) as usize;
+            let info = match vm.heap.get_func(fid) {
+                crate::value::LuaFunc::Closure(c) => {
+                    if idx < c.upvalues.len() {
+                        let name = c.proto.upvalue_names.get(idx).cloned().unwrap_or_default();
+                        Some((name, c.upvalues[idx]))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((name, uv_id)) = info {
+                match vm.heap.get_upvalue(uv_id) {
+                    crate::value::Upvalue::Closed(_) => {
+                        vm.heap
+                            .set_upvalue(uv_id, crate::value::Upvalue::Closed(new_val));
+                    }
+                    crate::value::Upvalue::Open {
+                        thread_id,
+                        stack_idx,
+                    } => {
+                        vm.heap.get_thread_mut(thread_id).stack[stack_idx] = new_val;
+                    }
+                }
+                let nsid = vm.heap.alloc_str(&name).map_err(VmError::from_lua_error)?;
+                Ok(NativeOutcome::Return(vec![GcValue::Str(nsid)]))
+            } else {
+                Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+            }
+        }
+        BuiltinId::DebugUpvalueId => {
+            let Some(GcValue::Func(fid)) = args.first().copied() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'upvalueid' (function expected)".to_string(),
+                ));
+            };
+            let n = check_int(vm, args, 1, "upvalueid")?;
+            if n < 1 {
+                return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+            }
+            let idx = (n - 1) as usize;
+            let res = match vm.heap.get_func(fid) {
+                crate::value::LuaFunc::Closure(c) => c
+                    .upvalues
+                    .get(idx)
+                    .map_or(GcValue::Nil, |&uv_id| GcValue::Int((uv_id as i64) + 1)),
+                crate::value::LuaFunc::Builtin { upvalues, .. } => {
+                    if idx < upvalues.len() {
+                        GcValue::Int(((fid as i64) << 16) + (idx as i64) + 1)
+                    } else {
+                        GcValue::Nil
+                    }
+                }
+                _ => GcValue::Nil,
+            };
+            Ok(NativeOutcome::Return(vec![res]))
+        }
+        BuiltinId::DebugUpvalueJoin => {
+            let Some(GcValue::Func(f1)) = args.first().copied() else {
+                return Err(VmError::runtime(
+                    "bad argument #1 to 'upvaluejoin' (Lua function expected)".to_string(),
+                ));
+            };
+            let n1 = check_int(vm, args, 1, "upvaluejoin")?;
+            let Some(GcValue::Func(f2)) = args.get(2).copied() else {
+                return Err(VmError::runtime(
+                    "bad argument #3 to 'upvaluejoin' (Lua function expected)".to_string(),
+                ));
+            };
+            let n2 = check_int(vm, args, 3, "upvaluejoin")?;
+
+            let uv2 = match vm.heap.get_func(f2) {
+                crate::value::LuaFunc::Closure(c) => {
+                    if n2 < 1 || (n2 as usize) > c.upvalues.len() {
+                        return Err(VmError::runtime(
+                            "bad argument #4 to 'upvaluejoin' (invalid upvalue index)".to_string(),
+                        ));
+                    }
+                    c.upvalues[(n2 - 1) as usize]
+                }
+                _ => {
+                    return Err(VmError::runtime(
+                        "bad argument #3 to 'upvaluejoin' (Lua function expected)".to_string(),
+                    ));
+                }
+            };
+            match vm.heap.get_func_mut(f1) {
+                crate::value::LuaFunc::Closure(c) => {
+                    if n1 < 1 || (n1 as usize) > c.upvalues.len() {
+                        return Err(VmError::runtime(
+                            "bad argument #2 to 'upvaluejoin' (invalid upvalue index)".to_string(),
+                        ));
+                    }
+                    Rc::make_mut(&mut c.upvalues)[(n1 - 1) as usize] = uv2;
+                }
+                _ => {
+                    return Err(VmError::runtime(
+                        "bad argument #1 to 'upvaluejoin' (Lua function expected)".to_string(),
+                    ));
+                }
+            }
+            Ok(NativeOutcome::Return(Vec::new()))
+        }
+        _ => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+    }
+}
+
+fn debug_getinfo_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let mut idx = 0usize;
+    let tid = if let Some(GcValue::Thread(t)) = args.first().copied() {
+        idx = 1;
+        t
+    } else {
+        vm.current_thread
+    };
+    let target = args.get(idx).copied().unwrap_or(GcValue::Nil);
+    let info = vm
+        .heap
+        .alloc_table(0, 10)
+        .map_err(VmError::from_lua_error)?;
+
+    match target {
+        GcValue::Func(fid) => {
+            match vm.heap.get_func(fid).clone() {
+                crate::value::LuaFunc::Closure(c) => {
+                    let src = vm
+                        .heap
+                        .alloc_str(&c.proto.source)
+                        .map_err(VmError::from_lua_error)?;
+                    let what = vm.heap.alloc_str("Lua").map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "source", GcValue::Str(src))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "short_src", GcValue::Str(src))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "what", GcValue::Str(what))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(
+                        vm,
+                        info,
+                        "linedefined",
+                        GcValue::Int(c.proto.line_defined as i64),
+                    )
+                    .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "currentline", GcValue::Int(-1))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "nups", GcValue::Int(c.upvalues.len() as i64))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "nparams", GcValue::Int(c.proto.num_params as i64))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "isvararg", GcValue::Bool(c.proto.is_vararg))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "func", GcValue::Func(fid))
+                        .map_err(VmError::from_lua_error)?;
+                }
+                _ => {
+                    let c_src = vm.heap.alloc_str("=[C]").map_err(VmError::from_lua_error)?;
+                    let what = vm.heap.alloc_str("C").map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "source", GcValue::Str(c_src))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "short_src", GcValue::Str(c_src))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "what", GcValue::Str(what))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "linedefined", GcValue::Int(-1))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "currentline", GcValue::Int(-1))
+                        .map_err(VmError::from_lua_error)?;
+                    set_table_field(vm, info, "func", GcValue::Func(fid))
+                        .map_err(VmError::from_lua_error)?;
+                }
+            }
+            Ok(NativeOutcome::Return(vec![GcValue::Table(info)]))
+        }
+        _ => {
+            let level = check_int(vm, args, idx, "getinfo")?;
+            if level < 0 {
+                return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+            }
+            let lvl = level as usize;
+            let frames_len = vm.heap.get_thread(tid).frame_len;
+            // level 0 = getinfo itself (C), level 1 = immediate Lua caller (`frames_len - 1`)
+            if lvl == 0 {
+                let c_src = vm.heap.alloc_str("=[C]").map_err(VmError::from_lua_error)?;
+                let what = vm.heap.alloc_str("C").map_err(VmError::from_lua_error)?;
+                let name = vm
+                    .heap
+                    .alloc_str("getinfo")
+                    .map_err(VmError::from_lua_error)?;
+                set_table_field(vm, info, "source", GcValue::Str(c_src))
+                    .map_err(VmError::from_lua_error)?;
+                set_table_field(vm, info, "what", GcValue::Str(what))
+                    .map_err(VmError::from_lua_error)?;
+                set_table_field(vm, info, "name", GcValue::Str(name))
+                    .map_err(VmError::from_lua_error)?;
+                set_table_field(vm, info, "currentline", GcValue::Int(-1))
+                    .map_err(VmError::from_lua_error)?;
+                return Ok(NativeOutcome::Return(vec![GcValue::Table(info)]));
+            }
+            if lvl > frames_len {
+                return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+            }
+            let fr = vm.heap.get_thread(tid).frames[frames_len - lvl];
+            let closure = vm.heap.get_closure(fr.func_id as usize).clone();
+            let proto = &closure.proto;
+            let pc = fr.pc as usize;
+            let line = if pc > 0 && pc - 1 < proto.lines.len() {
+                proto.lines[pc - 1] as i64
+            } else {
+                proto.line_defined as i64
+            };
+            let src = vm
+                .heap
+                .alloc_str(&proto.source)
+                .map_err(VmError::from_lua_error)?;
+            let name = vm
+                .heap
+                .alloc_str(&proto.name)
+                .map_err(VmError::from_lua_error)?;
+            let what_str = if proto.name == "main" { "main" } else { "Lua" };
+            let what = vm
+                .heap
+                .alloc_str(what_str)
+                .map_err(VmError::from_lua_error)?;
+            set_table_field(vm, info, "source", GcValue::Str(src))
+                .map_err(VmError::from_lua_error)?;
+            set_table_field(vm, info, "short_src", GcValue::Str(src))
+                .map_err(VmError::from_lua_error)?;
+            set_table_field(vm, info, "name", GcValue::Str(name))
+                .map_err(VmError::from_lua_error)?;
+            set_table_field(vm, info, "what", GcValue::Str(what))
+                .map_err(VmError::from_lua_error)?;
+            set_table_field(
+                vm,
+                info,
+                "linedefined",
+                GcValue::Int(proto.line_defined as i64),
+            )
+            .map_err(VmError::from_lua_error)?;
+            set_table_field(vm, info, "currentline", GcValue::Int(line))
+                .map_err(VmError::from_lua_error)?;
+            set_table_field(
+                vm,
+                info,
+                "nups",
+                GcValue::Int(closure.upvalues.len() as i64),
+            )
+            .map_err(VmError::from_lua_error)?;
+            set_table_field(vm, info, "nparams", GcValue::Int(proto.num_params as i64))
+                .map_err(VmError::from_lua_error)?;
+            set_table_field(vm, info, "isvararg", GcValue::Bool(proto.is_vararg))
+                .map_err(VmError::from_lua_error)?;
+            set_table_field(vm, info, "func", GcValue::Func(fr.func_id as usize))
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Table(info)]))
+        }
+    }
+}
+
+// =============================================================================
+// Platform Time & OS Helpers
+// =============================================================================
+
+#[cfg(not(target_arch = "wasm32"))]
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn current_unix_secs() -> i64 {
+    0
+}
+
+fn os_time_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    if args.is_empty() || args[0].is_nil() {
+        return Ok(NativeOutcome::Return(
+            vec![GcValue::Int(current_unix_secs())],
+        ));
+    }
+    let GcValue::Table(tid) = args[0] else {
+        return Err(VmError::runtime(
+            format!(
+            "bad argument #1 to 'time' (table expected, got {})",
+            args[0].type_name()
+        ),
+        ));
+    };
+    let get_field = |vm: &mut Vm, name: &str, default: Option<i64>| -> VmResult<i64> {
+        let k = vm.heap.alloc_str(name).map_err(VmError::from_lua_error)?;
+        let v = vm.heap.get_table(tid).raw_get(GcValue::Str(k));
+        if v.is_nil() {
+            if let Some(d) = default {
+                return Ok(d);
+            }
+            return Err(VmError::runtime(
+                format!(
+                "field '{}' missing in date table",
+                name
+            ),
+            ));
+        }
+        vm.coerce_to_int(v)
+            .ok_or_else(|| VmError::runtime(format!("field '{}' is not an integer", name)))
+    };
+    let year = get_field(&mut *vm, "year", None)?;
+    let month = get_field(&mut *vm, "month", None)?;
+    let day = get_field(&mut *vm, "day", None)?;
+    let hour = get_field(&mut *vm, "hour", Some(12))?;
+    let min = get_field(&mut *vm, "min", Some(0))?;
+    let sec = get_field(&mut *vm, "sec", Some(0))?;
+
+    let days = civil_to_days(year, month, day);
+    let ts = days * 86400 + hour * 3600 + min * 60 + sec;
+    Ok(NativeOutcome::Return(vec![GcValue::Int(ts)]))
+}
+
+fn os_date_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let raw_fmt = if !args.is_empty() && !args[0].is_nil() {
+        String::from_utf8_lossy(&check_bytes(vm, args, 0, "date")?).to_string()
+    } else {
+        "%c".to_string()
+    };
+    let ts = if args.len() >= 2 && !args[1].is_nil() {
+        check_int(vm, args, 1, "date")?
+    } else {
+        current_unix_secs()
+    };
+    let fmt = raw_fmt.strip_prefix('!').unwrap_or(&raw_fmt);
+    let (year, month, day, hour, min, sec, wday, yday) = unix_to_utc(ts);
+
+    if fmt == "*t" {
+        let tid = vm
+            .heap
+            .alloc_table(0, 10)
+            .map_err(VmError::from_lua_error)?;
+        set_table_field(vm, tid, "year", GcValue::Int(year)).map_err(VmError::from_lua_error)?;
+        set_table_field(vm, tid, "month", GcValue::Int(month)).map_err(VmError::from_lua_error)?;
+        set_table_field(vm, tid, "day", GcValue::Int(day)).map_err(VmError::from_lua_error)?;
+        set_table_field(vm, tid, "hour", GcValue::Int(hour)).map_err(VmError::from_lua_error)?;
+        set_table_field(vm, tid, "min", GcValue::Int(min)).map_err(VmError::from_lua_error)?;
+        set_table_field(vm, tid, "sec", GcValue::Int(sec)).map_err(VmError::from_lua_error)?;
+        set_table_field(vm, tid, "wday", GcValue::Int(wday)).map_err(VmError::from_lua_error)?;
+        set_table_field(vm, tid, "yday", GcValue::Int(yday)).map_err(VmError::from_lua_error)?;
+        set_table_field(vm, tid, "isdst", GcValue::Bool(false)).map_err(VmError::from_lua_error)?;
+        return Ok(NativeOutcome::Return(vec![GcValue::Table(tid)]));
+    }
+
+    let mut out = String::new();
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'Y' => {
+                    let _ = write!(out, "{:04}", year);
+                }
+                b'y' => {
+                    let _ = write!(out, "{:02}", year.rem_euclid(100));
+                }
+                b'm' => {
+                    let _ = write!(out, "{:02}", month);
+                }
+                b'd' => {
+                    let _ = write!(out, "{:02}", day);
+                }
+                b'H' => {
+                    let _ = write!(out, "{:02}", hour);
+                }
+                b'M' => {
+                    let _ = write!(out, "{:02}", min);
+                }
+                b'S' => {
+                    let _ = write!(out, "{:02}", sec);
+                }
+                b'j' => {
+                    let _ = write!(out, "{:03}", yday);
+                }
+                b'w' => {
+                    let _ = write!(out, "{}", wday - 1);
+                }
+                b'F' => {
+                    let _ = write!(out, "{:04}-{:02}-{:02}", year, month, day);
+                }
+                b'T' | b'X' => {
+                    let _ = write!(out, "{:02}:{:02}:{:02}", hour, min, sec);
+                }
+                b'c' => {
+                    let _ = write!(
+                        out,
+                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                        year, month, day, hour, min, sec
+                    );
+                }
+                b'%' => out.push('%'),
+                other => {
+                    out.push('%');
+                    out.push(other as char);
+                }
+            }
+            i += 1;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    let sid = vm.heap.alloc_str(&out).map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+}
+
+fn civil_to_days(y: i64, m: i64, d: i64) -> i64 {
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn unix_to_utc(ts: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
+    let days = ts.div_euclid(86400);
+    let rem = ts.rem_euclid(86400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let wday = (days + 4).rem_euclid(7) + 1; // 1 = Sunday .. 7 = Saturday
+
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let jan1 = civil_to_days(year, 1, 1);
+    let yday = days - jan1 + 1;
+    (year, m, d, hour, min, sec, wday, yday)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn os_getenv_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let key = String::from_utf8_lossy(&check_bytes(vm, args, 0, "getenv")?).to_string();
+    match std::env::var(&key) {
+        Ok(val) => {
+            let sid = vm.heap.alloc_str(&val).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        Err(_) => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn os_getenv_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn os_remove_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let path = String::from_utf8_lossy(&check_bytes(vm, args, 0, "remove")?).to_string();
+    let res = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+    match res {
+        Ok(()) => Ok(NativeOutcome::Return(vec![GcValue::Bool(true)])),
+        Err(e) => {
+            let msg = vm
+                .heap
+                .alloc_str(&e.to_string())
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn os_remove_impl(vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let msg = vm
+        .heap
+        .alloc_str("os.remove unsupported on wasm32")
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn os_rename_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let old = String::from_utf8_lossy(&check_bytes(vm, args, 0, "rename")?).to_string();
+    let new = String::from_utf8_lossy(&check_bytes(vm, args, 1, "rename")?).to_string();
+    match std::fs::rename(&old, &new) {
+        Ok(()) => Ok(NativeOutcome::Return(vec![GcValue::Bool(true)])),
+        Err(e) => {
+            let msg = vm
+                .heap
+                .alloc_str(&e.to_string())
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn os_rename_impl(vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let msg = vm
+        .heap
+        .alloc_str("os.rename unsupported on wasm32")
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn os_execute_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    if args.is_empty() || args[0].is_nil() {
+        return Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]));
+    }
+    let cmd = String::from_utf8_lossy(&check_bytes(vm, args, 0, "execute")?).to_string();
+    let status = run_shell_cmd(&cmd);
+    match status {
+        Ok(st) => {
+            let code = st.code().unwrap_or(1) as i64;
+            let exit_s = vm.heap.alloc_str("exit").map_err(VmError::from_lua_error)?;
+            if st.success() {
+                Ok(NativeOutcome::Return(
+                    vec![
+                    GcValue::Bool(true),
+                    GcValue::Str(exit_s),
+                    GcValue::Int(code),
+                ],
+                ))
+            } else {
+                Ok(NativeOutcome::Return(
+                    vec![
+                    GcValue::Nil,
+                    GcValue::Str(exit_s),
+                    GcValue::Int(code),
+                ],
+                ))
+            }
+        }
+        Err(_) => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+fn run_shell_cmd(cmd: &str) -> std::io::Result<std::process::ExitStatus> {
+    std::task::block_on(std::process::Command::new("sh").arg("-c").arg(cmd).status())
+}
+
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+fn run_shell_cmd(cmd: &str) -> std::io::Result<std::process::ExitStatus> {
+    std::task::block_on(
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg(cmd)
+            .status(),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn os_execute_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn os_exit_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let code = match args.first().copied() {
+        None | Some(GcValue::Nil) | Some(GcValue::Bool(true)) => 0i32,
+        Some(GcValue::Bool(false)) => 1i32,
+        Some(v) => vm.coerce_to_int(v).unwrap_or(1) as i32,
+    };
+    std::process::exit(code);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn os_exit_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Err(VmError::runtime(
+        "os.exit unsupported on wasm32".to_string(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn os_tmpname_impl(vm: &mut Vm) -> VmResult<NativeOutcome> {
+    let r = vm.next_rand_u64();
+    let p = std::env::temp_dir().join(format!("lua_tmp_{:016x}", r));
+    let sid = vm
+        .heap
+        .alloc_str(&p.to_string_lossy())
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn os_tmpname_impl(vm: &mut Vm) -> VmResult<NativeOutcome> {
+    let r = vm.next_rand_u64();
+    let sid = vm
+        .heap
+        .alloc_str(&format!("/tmp/lua_tmp_{:016x}", r))
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+}
+
+// =============================================================================
+// Platform File I/O Helpers
+// =============================================================================
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LuaFileHandle {
+    file: Option<std::fs::File>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn io_open_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    use std::fs::OpenOptions;
+    let path = String::from_utf8_lossy(&check_bytes(vm, args, 0, "open")?).to_string();
+    let mode = if args.len() >= 2 && !args[1].is_nil() {
+        String::from_utf8_lossy(&check_bytes(vm, args, 1, "open")?).to_string()
+    } else {
+        "r".to_string()
+    };
+    let clean = mode.trim_end_matches('b');
+    let mut opts = OpenOptions::new();
+    match clean {
+        "r" => {
+            opts.read(true);
+        }
+        "r+" => {
+            opts.read(true).write(true);
+        }
+        "w" => {
+            opts.write(true).create(true).truncate(true);
+        }
+        "w+" => {
+            opts.read(true).write(true).create(true).truncate(true);
+        }
+        "a" => {
+            opts.append(true).create(true);
+        }
+        "a+" => {
+            opts.read(true).append(true).create(true);
+        }
+        _ => {
+            return Err(VmError::runtime(
+                format!(
+                "bad argument #2 to 'open' (invalid mode '{}')",
+                mode
+            ),
+            ));
+        }
+    }
+    match opts.open(&path) {
+        Ok(f) => {
+            let handle = LuaFileHandle { file: Some(f) };
+            let ud = LuaUserData {
+                type_name: "FILE*".to_string(),
+                data: Rc::new(RefCell::new(handle)),
+                metatable: vm.file_mt,
+                user_values: Vec::new(),
+            };
+            let id = vm
+                .heap
+                .alloc_userdata(ud)
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::UserData(id)]))
+        }
+        Err(e) => {
+            let msg = vm
+                .heap
+                .alloc_str(&format!("{}: {}", path, e))
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn io_open_impl(vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let msg = vm
+        .heap
+        .alloc_str("io.open is not supported on wasm32")
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn io_type_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+    };
+    let ud = vm.heap.get_userdata(id);
+    if ud.type_name != "FILE*" {
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+    }
+    let is_open = ud
+        .data
+        .borrow()
+        .downcast_ref::<LuaFileHandle>()
+        .is_some_and(|h| h.file.is_some());
+    let label = if is_open { "file" } else { "closed file" };
+    let sid = vm.heap.alloc_str(label).map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn io_type_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_read_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    use std::io::Read;
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Err(VmError::runtime(
+            "bad argument #1 to 'read' (FILE* expected)".to_string(),
+        ));
+    };
+    let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
+    let mut borrowed = data_rc.borrow_mut();
+    let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() else {
+        return Err(VmError::runtime("invalid file handle".to_string()));
+    };
+    let Some(file) = fh.file.as_mut() else {
+        return Err(VmError::runtime("attempt to use a closed file".to_string()));
+    };
+    let mode_arg = args.get(1).copied().unwrap_or(GcValue::Nil);
+    let mode_str = match mode_arg {
+        GcValue::Nil => "l".to_string(),
+        GcValue::Str(sid) => String::from_utf8_lossy(vm.heap.get_string(sid)).to_string(),
+        GcValue::Int(n) => {
+            let mut buf = vec![0u8; n.max(0) as usize];
+            let got = file.read(&mut buf).unwrap_or(0);
+            if got == 0 && n > 0 {
+                return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+            }
+            buf.truncate(got);
+            let sid = vm.heap.alloc_string(buf).map_err(VmError::from_lua_error)?;
+            return Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]));
+        }
+        _ => "l".to_string(),
+    };
+    let clean = mode_str.trim_start_matches('*');
+    if clean.starts_with('a') {
+        let mut buf = Vec::new();
+        let _ = file.read_to_end(&mut buf);
+        let sid = vm.heap.alloc_string(buf).map_err(VmError::from_lua_error)?;
+        return Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]));
+    }
+    // Line mode ("l" or "L")
+    let keep_nl = clean.starts_with('L');
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut read_any = false;
+    loop {
+        match file.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                read_any = true;
+                if byte[0] == b'\n' {
+                    if keep_nl {
+                        line.push(b'\n');
+                    }
+                    break;
+                }
+                line.push(byte[0]);
+            }
+            Err(_) => break,
+        }
+    }
+    if !read_any {
+        Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+    } else {
+        let sid = vm
+            .heap
+            .alloc_string(line)
+            .map_err(VmError::from_lua_error)?;
+        Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn file_read_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_write_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    use std::io::Write;
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Err(VmError::runtime(
+            "bad argument #1 to 'write' (FILE* expected)".to_string(),
+        ));
+    };
+    let mut pieces = Vec::new();
+    for i in 1..args.len() {
+        pieces.push(check_bytes(vm, args, i, "write")?);
+    }
+    let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
+    let mut borrowed = data_rc.borrow_mut();
+    let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() else {
+        return Err(VmError::runtime("invalid file handle".to_string()));
+    };
+    let Some(file) = fh.file.as_mut() else {
+        return Err(VmError::runtime("attempt to use a closed file".to_string()));
+    };
+    for p in pieces {
+        if let Err(e) = file.write_all(&p) {
+            let msg = vm
+                .heap
+                .alloc_str(&e.to_string())
+                .map_err(VmError::from_lua_error)?;
+            return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+        }
+    }
+    Ok(NativeOutcome::Return(vec![GcValue::UserData(id)]))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn file_write_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_close_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]));
+    };
+    let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
+    let mut borrowed = data_rc.borrow_mut();
+    if let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() {
+        fh.file = None;
+    }
+    Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn file_close_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_flush_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    use std::io::Write;
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]));
+    };
+    let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
+    let mut borrowed = data_rc.borrow_mut();
+    if let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() {
+        if let Some(f) = fh.file.as_mut() {
+            let _ = f.flush();
+        }
+    }
+    Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn file_flush_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn file_seek_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    use std::io::{Seek, SeekFrom};
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Err(VmError::runtime(
+            "bad argument #1 to 'seek' (FILE* expected)".to_string(),
+        ));
+    };
+    let whence = if args.len() >= 2 && !args[1].is_nil() {
+        String::from_utf8_lossy(&check_bytes(vm, args, 1, "seek")?).to_string()
+    } else {
+        "cur".to_string()
+    };
+    let offset = if args.len() >= 3 && !args[2].is_nil() {
+        check_int(vm, args, 2, "seek")?
+    } else {
+        0
+    };
+    let from = match whence.as_str() {
+        "set" => SeekFrom::Start(offset.max(0) as u64),
+        "cur" => SeekFrom::Current(offset),
+        "end" => SeekFrom::End(offset),
+        _ => {
+            return Err(VmError::runtime(
+                format!(
+                "bad argument #2 to 'seek' (invalid option '{}')",
+                whence
+            ),
+            ));
+        }
+    };
+    let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
+    let mut borrowed = data_rc.borrow_mut();
+    let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() else {
+        return Err(VmError::runtime("invalid file handle".to_string()));
+    };
+    let Some(file) = fh.file.as_mut() else {
+        return Err(VmError::runtime("attempt to use a closed file".to_string()));
+    };
+    match file.seek(from) {
+        Ok(p) => Ok(NativeOutcome::Return(vec![GcValue::Int(p as i64)])),
+        Err(e) => {
+            let msg = vm
+                .heap
+                .alloc_str(&e.to_string())
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn file_seek_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+}
+
+fn io_lines_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Err(VmError::runtime(
+        "io.lines: use io.open() and f:read('l')".to_string(),
+    ))
+}
+
+fn file_lines_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+    Err(VmError::runtime(
+        "file:lines: use f:read('l') in a loop".to_string(),
+    ))
+}

@@ -1,0 +1,309 @@
+//! Full Lua 5.4 `utf8` standard library (`char`, `charpattern`, `codes`,
+//! `codepoint`, `len`, `offset`) including extended 5/6-byte UTF-8 and `lax` mode.
+
+use crate::{
+    error::LuaResult,
+    lexer::encode_lua_utf8,
+    stdlib::{check_bytes, check_int, resolve_pos, set_table_builtin, set_table_field},
+    value::{BuiltinId, GcValue},
+    vm::{NativeOutcome, Vm, VmError, VmResult},
+};
+
+const MAX_UNICODE: u32 = 0x10_FFFF;
+const MAX_UTF: u32 = 0x7FFF_FFFF;
+
+pub(crate) fn install(vm: &mut Vm) -> LuaResult<()> {
+    let tbl = vm.heap.alloc_table(0, 8)?;
+    let pat = vm.heap.alloc_string(
+        vec![b'[', 0x00, b'-', 0x7F, 0xC2, b'-', 0xFD, b']', b'[', 0x80, b'-', 0xBF, b']', b'*'],
+    )?;
+    set_table_field(vm, tbl, "charpattern", GcValue::Str(pat))?;
+
+    let fns = [
+        ("char", BuiltinId::Utf8Char),
+        ("codes", BuiltinId::Utf8Codes),
+        ("codepoint", BuiltinId::Utf8Codepoint),
+        ("len", BuiltinId::Utf8Len),
+        ("offset", BuiltinId::Utf8Offset),
+    ];
+    for (name, id) in fns {
+        set_table_builtin(vm, tbl, name, id)?;
+    }
+
+    let g = vm.globals;
+    set_table_field(vm, g, "utf8", GcValue::Table(tbl))?;
+    Ok(())
+}
+
+/// Decodes one UTF-8 character starting at `bytes[pos]`.
+/// Returns `Some((codepoint, next_pos))` on valid sequence, or `None` if invalid.
+fn decode_utf8(bytes: &[u8], pos: usize, strict: bool) -> Option<(u32, usize)> {
+    if pos >= bytes.len() {
+        return None;
+    }
+    let b0 = bytes[pos];
+    if b0 < 0x80 {
+        return Some((b0 as u32, pos + 1));
+    }
+    let (count, mut res, min_val): (usize, u32, u32) = if (b0 & 0xE0) == 0xC0 {
+        (1, (b0 & 0x1F) as u32, 0x80)
+    } else if (b0 & 0xF0) == 0xE0 {
+        (2, (b0 & 0x0F) as u32, 0x800)
+    } else if (b0 & 0xF8) == 0xF0 {
+        (3, (b0 & 0x07) as u32, 0x10000)
+    } else if !strict && (b0 & 0xFC) == 0xF8 {
+        (4, (b0 & 0x03) as u32, 0x20_0000)
+    } else if !strict && (b0 & 0xFE) == 0xFC {
+        (5, (b0 & 0x01) as u32, 0x400_0000)
+    } else {
+        return None;
+    };
+
+    if pos + count >= bytes.len() {
+        return None;
+    }
+    for i in 1..=count {
+        let cont = bytes[pos + i];
+        if (cont & 0xC0) != 0x80 {
+            return None;
+        }
+        res = (res << 6) | ((cont & 0x3F) as u32);
+    }
+    // Reject overlong encodings
+    if res < min_val {
+        return None;
+    }
+    if strict {
+        if res > MAX_UNICODE || (0xD800..=0xDFFF).contains(&res) {
+            return None;
+        }
+    } else if res > MAX_UTF {
+        return None;
+    }
+    Some((res, pos + count + 1))
+}
+
+fn is_cont(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
+pub(crate) fn call(
+    vm: &mut Vm,
+    id: BuiltinId,
+    upvalues: &[GcValue],
+    args: &[GcValue],
+) -> VmResult<NativeOutcome> {
+    match id {
+        BuiltinId::Utf8Char => {
+            let mut out = Vec::new();
+            for i in 0..args.len() {
+                let cp = check_int(vm, args, i, "char")?;
+                if cp < 0 || cp > (MAX_UTF as i64) {
+                    return Err(VmError::runtime(
+                        format!(
+                        "bad argument #{} to 'char' (value out of range)",
+                        i + 1
+                    ),
+                    ));
+                }
+                encode_lua_utf8(cp as u32, &mut out);
+            }
+            let sid = vm.heap.alloc_string(out).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::Utf8Len => {
+            let s = check_bytes(vm, args, 0, "len")?;
+            let len = s.len();
+            let raw_i = if args.len() >= 2 && !args[1].is_nil() {
+                check_int(vm, args, 1, "len")?
+            } else {
+                1
+            };
+            let raw_j = if args.len() >= 3 && !args[2].is_nil() {
+                check_int(vm, args, 2, "len")?
+            } else {
+                -1
+            };
+            let lax = args.get(3).copied().unwrap_or(GcValue::Nil).is_truthy();
+
+            let posi = resolve_pos(raw_i, len);
+            let posj = resolve_pos(raw_j, len);
+            if posi < 1 || posi > (len as i64) + 1 {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'len' (initial position out of bounds)".to_string(),
+                ));
+            }
+            if posj > (len as i64) {
+                return Err(VmError::runtime(
+                    "bad argument #3 to 'len' (final position out of bounds)".to_string(),
+                ));
+            }
+
+            let mut n = 0i64;
+            let mut cur = (posi - 1) as usize;
+            let end = if posj < 1 { 0 } else { posj as usize };
+            while cur < end {
+                let Some((_, next)) = decode_utf8(&s, cur, !lax) else {
+                    return Ok(NativeOutcome::Return(
+                        vec![
+                        GcValue::Nil,
+                        GcValue::Int((cur + 1) as i64),
+                    ],
+                    ));
+                };
+                cur = next;
+                n += 1;
+            }
+            Ok(NativeOutcome::Return(vec![GcValue::Int(n)]))
+        }
+        BuiltinId::Utf8Codepoint => {
+            let s = check_bytes(vm, args, 0, "codepoint")?;
+            let len = s.len();
+            let raw_i = if args.len() >= 2 && !args[1].is_nil() {
+                check_int(vm, args, 1, "codepoint")?
+            } else {
+                1
+            };
+            let posi = resolve_pos(raw_i, len);
+            let raw_j = if args.len() >= 3 && !args[2].is_nil() {
+                check_int(vm, args, 2, "codepoint")?
+            } else {
+                posi
+            };
+            let posj = resolve_pos(raw_j, len);
+            let lax = args.get(3).copied().unwrap_or(GcValue::Nil).is_truthy();
+
+            if posi < 1 {
+                return Err(VmError::runtime(
+                    "bad argument #2 to 'codepoint' (out of bounds)".to_string(),
+                ));
+            }
+            if posj > (len as i64) {
+                return Err(VmError::runtime(
+                    "bad argument #3 to 'codepoint' (out of bounds)".to_string(),
+                ));
+            }
+            if posi > posj {
+                return Ok(NativeOutcome::Return(Vec::new()));
+            }
+            let mut out = Vec::new();
+            let mut cur = (posi - 1) as usize;
+            let end = posj as usize;
+            while cur < end {
+                let Some((cp, next)) = decode_utf8(&s, cur, !lax) else {
+                    return Err(VmError::runtime("invalid UTF-8 code".to_string()));
+                };
+                out.push(GcValue::Int(cp as i64));
+                cur = next;
+            }
+            Ok(NativeOutcome::Return(out))
+        }
+        BuiltinId::Utf8Offset => {
+            let s = check_bytes(vm, args, 0, "offset")?;
+            let len = s.len();
+            let mut n = check_int(vm, args, 1, "offset")?;
+            let default_i = if n >= 0 { 1 } else { (len as i64) + 1 };
+            let raw_i = if args.len() >= 3 && !args[2].is_nil() {
+                check_int(vm, args, 2, "offset")?
+            } else {
+                default_i
+            };
+            let posi = resolve_pos(raw_i, len);
+            if posi < 1 || posi > (len as i64) + 1 {
+                return Err(VmError::runtime(
+                    "bad argument #3 to 'offset' (position out of bounds)".to_string(),
+                ));
+            }
+            let mut cur = (posi - 1) as usize;
+            if n == 0 {
+                while cur > 0 && cur < len && is_cont(s[cur]) {
+                    cur -= 1;
+                }
+                return Ok(NativeOutcome::Return(vec![GcValue::Int((cur + 1) as i64)]));
+            }
+            if cur < len && is_cont(s[cur]) {
+                return Err(VmError::runtime(
+                    "initial position is a continuation byte".to_string(),
+                ));
+            }
+            if n < 0 {
+                while n < 0 && cur > 0 {
+                    loop {
+                        cur -= 1;
+                        if cur == 0 || !is_cont(s[cur]) {
+                            break;
+                        }
+                    }
+                    n += 1;
+                }
+            } else {
+                n -= 1;
+                while n > 0 && cur < len {
+                    loop {
+                        cur += 1;
+                        if cur >= len || !is_cont(s[cur]) {
+                            break;
+                        }
+                    }
+                    n -= 1;
+                }
+            }
+            if n == 0 {
+                Ok(NativeOutcome::Return(vec![GcValue::Int((cur + 1) as i64)]))
+            } else {
+                Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+            }
+        }
+        BuiltinId::Utf8Codes => {
+            let bytes = check_bytes(vm, args, 0, "codes")?;
+            let lax = args.get(1).copied().unwrap_or(GcValue::Nil).is_truthy();
+            let sid = vm
+                .heap
+                .alloc_string(bytes)
+                .map_err(VmError::from_lua_error)?;
+            let iter = vm
+                .alloc_builtin_closure(BuiltinId::Utf8CodesIter, vec![GcValue::Bool(lax)])
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(
+                vec![
+                GcValue::Func(iter),
+                GcValue::Str(sid),
+                GcValue::Int(-1),
+            ],
+            ))
+        }
+        BuiltinId::Utf8CodesIter => {
+            let strict = !upvalues
+                .first()
+                .copied()
+                .unwrap_or(GcValue::Bool(false))
+                .is_truthy();
+            let s = check_bytes(vm, args, 0, "codes")?;
+            let prev = check_int(vm, args, 1, "codes")?;
+            let next_pos = if prev < 0 {
+                0usize
+            } else if prev == 0 || (prev as usize) > s.len() {
+                s.len()
+            } else {
+                let p = (prev - 1) as usize;
+                match decode_utf8(&s, p, strict) {
+                    Some((_, next)) => next,
+                    None => p + 1,
+                }
+            };
+            if next_pos >= s.len() {
+                return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+            }
+            let Some((cp, _)) = decode_utf8(&s, next_pos, strict) else {
+                return Err(VmError::runtime("invalid UTF-8 code".to_string()));
+            };
+            Ok(NativeOutcome::Return(
+                vec![
+                GcValue::Int((next_pos + 1) as i64),
+                GcValue::Int(cp as i64),
+            ],
+            ))
+        }
+        _ => unreachable!(),
+    }
+}

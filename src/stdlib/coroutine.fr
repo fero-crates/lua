@@ -1,0 +1,150 @@
+//! Full Lua 5.4 `coroutine` standard library (`close`, `create`, `isyieldable`,
+//! `resume`, `running`, `status`, `wrap`, `yield`).
+
+use crate::{
+    error::LuaResult,
+    stdlib::{set_table_builtin, set_table_field},
+    value::{BuiltinId, GcValue, LuaThread},
+    vm::{NativeOutcome, Vm, VmError, VmResult},
+};
+
+pub(crate) fn install(vm: &mut Vm) -> LuaResult<()> {
+    let tbl = vm.heap.alloc_table(0, 12)?;
+    let fns = [
+        ("close", BuiltinId::CoroClose),
+        ("create", BuiltinId::CoroCreate),
+        ("isyieldable", BuiltinId::CoroIsYieldable),
+        ("resume", BuiltinId::CoroResume),
+        ("running", BuiltinId::CoroRunning),
+        ("status", BuiltinId::CoroStatus),
+        ("wrap", BuiltinId::CoroWrap),
+        ("yield", BuiltinId::CoroYield),
+    ];
+    for (name, id) in fns {
+        set_table_builtin(vm, tbl, name, id)?;
+    }
+    let g = vm.globals;
+    set_table_field(vm, g, "coroutine", GcValue::Table(tbl))?;
+    Ok(())
+}
+
+fn check_thread(args: &[GcValue], idx: usize, fn_name: &str) -> VmResult<usize> {
+    match args.get(idx).copied().unwrap_or(GcValue::Nil) {
+        GcValue::Thread(tid) => Ok(tid),
+        other => Err(VmError::runtime(
+            format!(
+            "bad argument #{} to '{}' (thread expected, got {})",
+            idx + 1,
+            fn_name,
+            other.type_name()
+        ),
+        )),
+    }
+}
+
+pub(crate) fn call(
+    vm: &mut Vm,
+    id: BuiltinId,
+    upvalues: &[GcValue],
+    args: &[GcValue],
+) -> VmResult<NativeOutcome> {
+    match id {
+        BuiltinId::CoroCreate => {
+            let Some(GcValue::Func(fid)) = args.first().copied() else {
+                let got = args.first().copied().unwrap_or(GcValue::Nil).type_name();
+                return Err(VmError::runtime(
+                    format!(
+                    "bad argument #1 to 'create' (function expected, got {})",
+                    got
+                ),
+                ));
+            };
+            let tid = vm
+                .heap
+                .alloc_thread(LuaThread::new_coroutine(fid))
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Thread(tid)]))
+        }
+        BuiltinId::CoroResume => {
+            let tid = check_thread(args, 0, "resume")?;
+            let (ok, vals) = vm.resume_coroutine(tid, &args[1..])?;
+            let mut out = Vec::with_capacity(vals.len() + 1);
+            out.push(GcValue::Bool(ok));
+            out.extend(vals);
+            Ok(NativeOutcome::Return(out))
+        }
+        BuiltinId::CoroYield => Ok(NativeOutcome::Yield(args.to_vec())),
+        BuiltinId::CoroWrap => {
+            let Some(GcValue::Func(fid)) = args.first().copied() else {
+                let got = args.first().copied().unwrap_or(GcValue::Nil).type_name();
+                return Err(VmError::runtime(
+                    format!(
+                    "bad argument #1 to 'wrap' (function expected, got {})",
+                    got
+                ),
+                ));
+            };
+            let tid = vm
+                .heap
+                .alloc_thread(LuaThread::new_coroutine(fid))
+                .map_err(VmError::from_lua_error)?;
+            let wrapper = vm
+                .alloc_builtin_closure(BuiltinId::CoroWrapIter, vec![GcValue::Thread(tid)])
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Func(wrapper)]))
+        }
+        BuiltinId::CoroWrapIter => {
+            let Some(GcValue::Thread(tid)) = upvalues.first().copied() else {
+                return Err(VmError::runtime("corrupted coroutine wrapper".to_string()));
+            };
+            let (ok, vals) = vm.resume_coroutine(tid, args)?;
+            if ok {
+                Ok(NativeOutcome::Return(vals))
+            } else {
+                let err_val = vals.first().copied().unwrap_or(GcValue::Nil);
+                let msg = String::from_utf8_lossy(&vm.tostring_value(err_val)?).to_string();
+                Err(VmError {
+                    err: crate::error::LuaError::runtime(msg),
+                    lua_val: Some(err_val),
+                    uncatchable: false,
+                })
+            }
+        }
+        BuiltinId::CoroStatus => {
+            let tid = check_thread(args, 0, "status")?;
+            let s = vm.heap.get_thread(tid).status_str();
+            let sid = vm.heap.alloc_str(s).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        }
+        BuiltinId::CoroRunning => {
+            let tid = vm.current_thread;
+            let is_main = vm.heap.get_thread(tid).is_main;
+            Ok(NativeOutcome::Return(
+                vec![
+                GcValue::Thread(tid),
+                GcValue::Bool(is_main),
+            ],
+            ))
+        }
+        BuiltinId::CoroIsYieldable => {
+            let tid = if args.is_empty() || args[0].is_nil() {
+                vm.current_thread
+            } else {
+                check_thread(args, 0, "isyieldable")?
+            };
+            let th = vm.heap.get_thread(tid);
+            let yieldable = !th.is_main && !th.active_frames().iter().any(|f| f.is_boundary());
+            Ok(NativeOutcome::Return(vec![GcValue::Bool(yieldable)]))
+        }
+        BuiltinId::CoroClose => {
+            let tid = check_thread(args, 0, "close")?;
+            let (ok, err) = vm.close_coroutine(tid)?;
+            if let Some(ev) = err {
+                Ok(NativeOutcome::Return(vec![GcValue::Bool(ok), ev]))
+            } else {
+                Ok(NativeOutcome::Return(vec![GcValue::Bool(ok)]))
+            }
+        }
+        _ => unreachable!(),
+    }
+}

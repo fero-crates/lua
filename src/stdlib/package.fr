@@ -1,0 +1,251 @@
+//! Sandboxed Lua 5.4 `package` library and `require()` with `package.loaded`,
+//! `package.preload`, virtual in-memory modules, and host custom module loaders.
+
+use std::fmt::Write as _;
+
+use crate::{
+    error::LuaResult,
+    stdlib::{check_bytes, set_table_builtin, set_table_field},
+    value::{BuiltinId, GcValue},
+    vm::{NativeOutcome, Vm, VmError, VmResult},
+};
+
+pub(crate) fn install(vm: &mut Vm) -> LuaResult<()> {
+    let pkg = vm.heap.alloc_table(0, 8)?;
+    let loaded = vm.heap.alloc_table(0, 16)?;
+    let preload = vm.heap.alloc_table(0, 8)?;
+    let searchers = vm.heap.alloc_table(4, 0)?;
+
+    // Populate `package.loaded` with already-installed standard libraries
+    let std_names = [
+        "_G",
+        "math",
+        "table",
+        "string",
+        "utf8",
+        "coroutine",
+        "os",
+        "io",
+        "debug",
+    ];
+    for name in std_names {
+        let key = vm.heap.alloc_str(name)?;
+        let val = vm.heap.get_table(vm.globals).raw_get(GcValue::Str(key));
+        if !val.is_nil() {
+            let _ = vm
+                .heap
+                .get_table_mut(loaded)
+                .raw_set(GcValue::Str(key), val);
+        }
+    }
+    set_table_field(vm, loaded, "package", GcValue::Table(pkg))?;
+
+    let cfg = vm.heap.alloc_str("/\n;\n?\n!\n-\n")?;
+    let path = vm.heap.alloc_str("?.lua;?/init.lua")?;
+    let cpath = vm.heap.alloc_str("")?;
+    set_table_field(vm, pkg, "config", GcValue::Str(cfg))?;
+    set_table_field(vm, pkg, "path", GcValue::Str(path))?;
+    set_table_field(vm, pkg, "cpath", GcValue::Str(cpath))?;
+    set_table_field(vm, pkg, "loaded", GcValue::Table(loaded))?;
+    set_table_field(vm, pkg, "preload", GcValue::Table(preload))?;
+    set_table_field(vm, pkg, "searchers", GcValue::Table(searchers))?;
+    set_table_builtin(vm, pkg, "searchpath", BuiltinId::PackageSearchPath)?;
+
+    let g = vm.globals;
+    set_table_field(vm, g, "package", GcValue::Table(pkg))?;
+    set_table_builtin(vm, g, "require", BuiltinId::Require)?;
+
+    // Also keep `package.loaded` and `package.preload` in registry for internal access
+    let reg = vm.registry;
+    set_table_field(vm, reg, "_LOADED", GcValue::Table(loaded))?;
+    set_table_field(vm, reg, "_PRELOAD", GcValue::Table(preload))?;
+    Ok(())
+}
+
+pub(crate) fn call(vm: &mut Vm, id: BuiltinId, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    match id {
+        BuiltinId::Require => require_impl(vm, args),
+        BuiltinId::PackageSearchPath => {
+            let name_bytes = check_bytes(vm, args, 0, "searchpath")?;
+            let path_bytes = check_bytes(vm, args, 1, "searchpath")?;
+            let sep = if args.len() >= 3 && !args[2].is_nil() {
+                String::from_utf8_lossy(&check_bytes(vm, args, 2, "searchpath")?).to_string()
+            } else {
+                ".".to_string()
+            };
+            let rep = if args.len() >= 4 && !args[3].is_nil() {
+                String::from_utf8_lossy(&check_bytes(vm, args, 3, "searchpath")?).to_string()
+            } else {
+                "/".to_string()
+            };
+            let name = String::from_utf8_lossy(&name_bytes).replace(&sep, &rep);
+            let path = String::from_utf8_lossy(&path_bytes);
+            let mut tried = String::new();
+            for tmpl in path.split(';') {
+                if tmpl.is_empty() {
+                    continue;
+                }
+                let candidate = tmpl.replace('?', &name);
+                if vm.virtual_modules.contains_key(&candidate) {
+                    let s = vm
+                        .heap
+                        .alloc_str(&candidate)
+                        .map_err(VmError::from_lua_error)?;
+                    return Ok(NativeOutcome::Return(vec![GcValue::Str(s)]));
+                }
+                let _ = write!(tried, "\n\tno virtual file '{}'", candidate);
+            }
+            let err = vm.heap.alloc_str(&tried).map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(err)]))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn require_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let mod_bytes = check_bytes(vm, args, 0, "require")?;
+    let mod_name = String::from_utf8_lossy(&mod_bytes).to_string();
+    let mod_key = vm
+        .heap
+        .alloc_string(mod_bytes)
+        .map_err(VmError::from_lua_error)?;
+
+    // 1. Check `package.loaded[mod_name]`
+    let pkg_key = vm
+        .heap
+        .alloc_str("package")
+        .map_err(VmError::from_lua_error)?;
+    let pkg_val = vm.heap.get_table(vm.globals).raw_get(GcValue::Str(pkg_key));
+    let loaded_key = vm
+        .heap
+        .alloc_str("loaded")
+        .map_err(VmError::from_lua_error)?;
+    let loaded_val = if let GcValue::Table(pid) = pkg_val {
+        vm.heap.get_table(pid).raw_get(GcValue::Str(loaded_key))
+    } else {
+        let lk = vm
+            .heap
+            .alloc_str("_LOADED")
+            .map_err(VmError::from_lua_error)?;
+        vm.heap.get_table(vm.registry).raw_get(GcValue::Str(lk))
+    };
+
+    if let GcValue::Table(lid) = loaded_val {
+        let existing = vm.heap.get_table(lid).raw_get(GcValue::Str(mod_key));
+        if existing.is_truthy() {
+            return Ok(NativeOutcome::Return(vec![existing]));
+        }
+    }
+
+    // 2. Check `package.preload[mod_name]`
+    let preload_key = vm
+        .heap
+        .alloc_str("preload")
+        .map_err(VmError::from_lua_error)?;
+    let mut loader: Option<(GcValue, GcValue)> = None;
+    if let GcValue::Table(pid) = pkg_val {
+        let preload_val = vm.heap.get_table(pid).raw_get(GcValue::Str(preload_key));
+        if let GcValue::Table(plid) = preload_val {
+            let f = vm.heap.get_table(plid).raw_get(GcValue::Str(mod_key));
+            if !f.is_nil() {
+                let extra = vm
+                    .heap
+                    .alloc_str(":preload:")
+                    .map_err(VmError::from_lua_error)?;
+                loader = Some((f, GcValue::Str(extra)));
+            }
+        }
+    }
+
+    // 3. Check user-registered `package.searchers`
+    let mut search_errors = String::new();
+    if loader.is_none() {
+        if let GcValue::Table(pid) = pkg_val {
+            let sk = vm
+                .heap
+                .alloc_str("searchers")
+                .map_err(VmError::from_lua_error)?;
+            let sval = vm.heap.get_table(pid).raw_get(GcValue::Str(sk));
+            if let GcValue::Table(sid) = sval {
+                let n = vm.heap.get_table(sid).raw_len();
+                for i in 1..=n {
+                    let searcher = vm.heap.get_table(sid).raw_get(GcValue::Int(i as i64));
+                    if !searcher.is_nil() {
+                        let rets = vm.call_value(searcher, &[GcValue::Str(mod_key)])?;
+                        let first = rets.first().copied().unwrap_or(GcValue::Nil);
+                        if matches!(first, GcValue::Func(_)) {
+                            let extra = rets.get(1).copied().unwrap_or(GcValue::Nil);
+                            loader = Some((first, extra));
+                            break;
+                        } else if let GcValue::Str(err_sid) = first {
+                            search_errors
+                                .push_str(&String::from_utf8_lossy(vm.heap.get_string(err_sid)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Check sandboxed in-memory virtual modules & custom host loader
+    if loader.is_none() {
+        let src_opt = vm.virtual_modules.get(&mod_name).cloned().or_else(|| {
+            let slash = mod_name.replace('.', "/");
+            vm.virtual_modules
+                .get(&format!("{}.lua", slash))
+                .cloned()
+                .or_else(|| {
+                    vm.custom_loader
+                        .clone()
+                        .and_then(|cb| (cb.borrow_mut())(&mod_name))
+                })
+        });
+        if let Some(src) = src_opt {
+            let chunk_name = format!("@{}", mod_name);
+            let fid = vm
+                .load_chunk(src.as_bytes(), &chunk_name, None)
+                .map_err(VmError::from_lua_error)?;
+            let extra = vm
+                .heap
+                .alloc_str(&chunk_name)
+                .map_err(VmError::from_lua_error)?;
+            loader = Some((GcValue::Func(fid), GcValue::Str(extra)));
+        }
+    }
+
+    let Some((loader_fn, loader_data)) = loader else {
+        return Err(VmError::runtime(
+            format!(
+            "module '{}' not found:{}",
+            mod_name, search_errors
+        ),
+        ));
+    };
+
+    let rets = vm.call_value(loader_fn, &[GcValue::Str(mod_key), loader_data])?;
+    let mut result = rets.first().copied().unwrap_or(GcValue::Nil);
+
+    if let GcValue::Table(lid) = loaded_val {
+        if !result.is_nil() {
+            let _ = vm
+                .heap
+                .get_table_mut(lid)
+                .raw_set(GcValue::Str(mod_key), result);
+        } else {
+            let existing = vm.heap.get_table(lid).raw_get(GcValue::Str(mod_key));
+            if existing.is_nil() {
+                result = GcValue::Bool(true);
+                let _ = vm
+                    .heap
+                    .get_table_mut(lid)
+                    .raw_set(GcValue::Str(mod_key), result);
+            } else {
+                result = existing;
+            }
+        }
+    } else if result.is_nil() {
+        result = GcValue::Bool(true);
+    }
+
+    Ok(NativeOutcome::Return(vec![result, loader_data]))
+}
