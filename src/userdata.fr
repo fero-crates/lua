@@ -1,0 +1,344 @@
+//! Declarative [`UserData`] trait and [`UserDataMethods`] builder for exposing typed Fero
+//! objects with methods and metamethods to Lua scripts without manual metatable boilerplate.
+
+use std::{
+    any::{Any, TypeId},
+    cell::RefCell,
+    marker::PhantomData,
+    rc::Rc,
+};
+
+use crate::{
+    AnyUserData, FromLuaMulti, IntoLuaMulti, Lua, LuaError, LuaResult, MultiValue, Value,
+    value::{GcValue, LuaFunc},
+    vm::HostFn,
+};
+
+/// Trait implemented by host types exposed to Lua via [`Lua::create_userdata`].
+///
+/// Implementing `UserData` automatically builds and caches a per-type Lua metatable
+/// (`__name`, `__index` method dispatch table, and any registered metamethods) on the first
+/// [`Lua::create_userdata`] call for that type.
+///
+/// # Example
+///
+/// ```fero
+/// use lua::prelude::*;
+///
+/// struct Counter {
+///     value: i64,
+/// }
+///
+/// impl UserData for Counter {
+///     fn type_name() -> &'static str {
+///         "Counter"
+///     }
+///
+///     fn add_methods(methods: &mut UserDataMethods<Self>) {
+///         methods.add_method("get", |_, this, ()| Ok(this.value));
+///         methods.add_method_mut("add", |_, this, delta: i64| {
+///             this.value += delta;
+///             Ok(this.value)
+///         });
+///         methods.add_meta_method("__tostring", |_, this, ()| {
+///             Ok(format!("Counter({})", this.value))
+///         });
+///     }
+/// }
+///
+/// let mut lua = Lua::new().unwrap();
+/// let ud = lua.create_userdata(Counter { value: 10 }).unwrap();
+/// lua.set_global("c", ud).unwrap();
+/// let next: i64 = lua.eval("c:add(5)").unwrap();
+/// assert_eq!(next, 15);
+/// let s: String = lua.eval("tostring(c)").unwrap();
+/// assert_eq!(s, "Counter(15)");
+/// ```
+pub trait UserData: Sized + 'static {
+    /// Human-readable Lua type name placed in `__name` and used in error messages.
+    fn type_name() -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
+    /// Registers methods and metamethods for this type on `methods`.
+    fn add_methods(methods: &mut UserDataMethods<Self>) {
+        let _ = methods;
+    }
+}
+
+/// Collector used inside [`UserData::add_methods`] to register methods and metamethods for `T`.
+pub struct UserDataMethods<T: 'static> {
+    pub(crate) methods: Vec<(String, HostFn)>,
+    pub(crate) meta_methods: Vec<(String, HostFn)>,
+    _marker: PhantomData<T>,
+}
+
+impl<T: 'static> UserDataMethods<T> {
+    pub(crate) fn new() -> UserDataMethods<T> {
+        UserDataMethods {
+            methods: Vec::new(),
+            meta_methods: Vec::new(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Registers a read-only method callable as `obj:name(args...)` in Lua.
+    pub fn add_method<A, R, F>(&mut self, name: &str, f: F)
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+        F: FnMut(&mut Lua, &T, A) -> LuaResult<R> + 'static,
+    {
+        self.methods
+            .push((name.to_string(), wrap_method::<T, A, R, F>(f)));
+    }
+
+    /// Registers a mutating method callable as `obj:name(args...)` in Lua.
+    pub fn add_method_mut<A, R, F>(&mut self, name: &str, f: F)
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+        F: FnMut(&mut Lua, &mut T, A) -> LuaResult<R> + 'static,
+    {
+        self.methods
+            .push((name.to_string(), wrap_method_mut::<T, A, R, F>(f)));
+    }
+
+    /// Registers a static/associated function on the method table (does not extract `self`).
+    pub fn add_function<A, R, F>(&mut self, name: &str, mut f: F)
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+        F: FnMut(&mut Lua, A) -> LuaResult<R> + 'static,
+    {
+        let cb: HostFn = Rc::new(RefCell::new(
+            move |lua: &mut Lua, args: &mut MultiValue, out: &mut MultiValue| {
+                let parsed = A::from_lua_multi(args, &mut *lua)?;
+                let res = f(&mut *lua, parsed)?;
+                res.push_into_multi(lua, out)
+            },
+        ));
+        self.methods.push((name.to_string(), cb));
+    }
+
+    /// Registers a read-only metamethod (such as `"__tostring"`, `"__len"`, `"__call"`) receiving
+    /// `&T` as `self` and remaining Lua operands as `A`.
+    pub fn add_meta_method<A, R, F>(&mut self, name: &str, f: F)
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+        F: FnMut(&mut Lua, &T, A) -> LuaResult<R> + 'static,
+    {
+        self.meta_methods
+            .push((name.to_string(), wrap_method::<T, A, R, F>(f)));
+    }
+
+    /// Registers a mutating metamethod receiving `&mut T` as `self` and remaining Lua operands as
+    /// `A`.
+    pub fn add_meta_method_mut<A, R, F>(&mut self, name: &str, f: F)
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+        F: FnMut(&mut Lua, &mut T, A) -> LuaResult<R> + 'static,
+    {
+        self.meta_methods
+            .push((name.to_string(), wrap_method_mut::<T, A, R, F>(f)));
+    }
+
+    /// Registers a raw metamethod (such as `"__add"` or `"__eq"`) that receives all operands via
+    /// `A` without requiring argument 0 to be `&T`.
+    pub fn add_meta_function<A, R, F>(&mut self, name: &str, mut f: F)
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+        F: FnMut(&mut Lua, A) -> LuaResult<R> + 'static,
+    {
+        let cb: HostFn = Rc::new(RefCell::new(
+            move |lua: &mut Lua, args: &mut MultiValue, out: &mut MultiValue| {
+                let parsed = A::from_lua_multi(args, &mut *lua)?;
+                let res = f(&mut *lua, parsed)?;
+                res.push_into_multi(lua, out)
+            },
+        ));
+        self.meta_methods.push((name.to_string(), cb));
+    }
+}
+
+fn extract_userdata_rc(lua: &Lua, first: Option<Value>) -> LuaResult<Rc<RefCell<dyn Any>>> {
+    let Some(val) = first else {
+        return Err(LuaError::type_error("userdata", "no value"));
+    };
+    let Value::UserData(ud) = val else {
+        return Err(LuaError::type_error("userdata", val.type_name()));
+    };
+    Ok(Rc::clone(&lua.heap.get_userdata(ud.id()).data))
+}
+
+fn wrap_method<T, A, R, F>(mut f: F) -> HostFn
+where
+    T: 'static,
+    A: FromLuaMulti,
+    R: IntoLuaMulti,
+    F: FnMut(&mut Lua, &T, A) -> LuaResult<R> + 'static,
+{
+    Rc::new(RefCell::new(
+        move |lua: &mut Lua, args: &mut MultiValue, out: &mut MultiValue| {
+            let first = args.pop_front();
+            let rc = extract_userdata_rc(lua, first)?;
+            let parsed = A::from_lua_multi(args, lua)?;
+            let borrowed = rc.try_borrow().map_err(|_| {
+                LuaError::runtime("userdata is already mutably borrowed".to_string())
+            })?;
+            let Some(this) = borrowed.downcast_ref::<T>() else {
+                return Err(LuaError::type_error(std::any::type_name::<T>(), "userdata"));
+            };
+            let res = f(&mut *lua, this, parsed)?;
+            drop(borrowed);
+            res.push_into_multi(lua, out)
+        },
+    ))
+}
+
+fn wrap_method_mut<T, A, R, F>(mut f: F) -> HostFn
+where
+    T: 'static,
+    A: FromLuaMulti,
+    R: IntoLuaMulti,
+    F: FnMut(&mut Lua, &mut T, A) -> LuaResult<R> + 'static,
+{
+    Rc::new(RefCell::new(
+        move |lua: &mut Lua, args: &mut MultiValue, out: &mut MultiValue| {
+            let first = args.pop_front();
+            let rc = extract_userdata_rc(lua, first)?;
+            let parsed = A::from_lua_multi(args, lua)?;
+            let mut borrowed = rc
+                .try_borrow_mut()
+                .map_err(|_| LuaError::runtime("userdata is already borrowed".to_string()))?;
+            let Some(this) = borrowed.downcast_mut::<T>() else {
+                return Err(LuaError::type_error(std::any::type_name::<T>(), "userdata"));
+            };
+            let res = f(&mut *lua, this, parsed)?;
+            drop(borrowed);
+            res.push_into_multi(lua, out)
+        },
+    ))
+}
+
+impl Lua {
+    pub(crate) fn get_or_init_userdata_mt<T: UserData>(&mut self) -> LuaResult<usize> {
+        let tid = TypeId::of::<T>();
+        for &(existing_tid, mt_id) in self.userdata_mts.iter() {
+            if existing_tid == tid {
+                return Ok(mt_id);
+            }
+        }
+
+        let mut builder = UserDataMethods::<T>::new();
+        T::add_methods(&mut builder);
+
+        let mt_id = self.heap.alloc_table(0, builder.meta_methods.len() + 2)?;
+        let name_k = self.heap.alloc_str("__name")?;
+        let name_v = self.heap.alloc_str(T::type_name())?;
+        let _ = self
+            .heap
+            .get_table_mut(mt_id)
+            .raw_set(GcValue::Str(name_k), GcValue::Str(name_v));
+
+        let mut has_custom_index = false;
+        for (mname, cb) in builder.meta_methods {
+            if mname == "__index" {
+                has_custom_index = true;
+            }
+            let fid = self.register_host_fn(cb)?;
+            let k = self.heap.alloc_str(&mname)?;
+            let _ = self
+                .heap
+                .get_table_mut(mt_id)
+                .raw_set(GcValue::Str(k), GcValue::Func(fid));
+        }
+
+        if !builder.methods.is_empty() && !has_custom_index {
+            let methods_tbl = self.heap.alloc_table(0, builder.methods.len())?;
+            for (mname, cb) in builder.methods {
+                let fid = self.register_host_fn(cb)?;
+                let k = self.heap.alloc_str(&mname)?;
+                let _ = self
+                    .heap
+                    .get_table_mut(methods_tbl)
+                    .raw_set(GcValue::Str(k), GcValue::Func(fid));
+            }
+            let idx_k = self.heap.alloc_str("__index")?;
+            let _ = self
+                .heap
+                .get_table_mut(mt_id)
+                .raw_set(GcValue::Str(idx_k), GcValue::Table(methods_tbl));
+        }
+
+        self.userdata_mts.push((tid, mt_id));
+        Ok(mt_id)
+    }
+
+    pub(crate) fn register_host_fn(&mut self, cb: HostFn) -> LuaResult<usize> {
+        let hid = self.next_host_fn_id;
+        self.next_host_fn_id += 1;
+        self.host_fns.insert(hid, cb);
+        self.heap.alloc_func(LuaFunc::Host(hid))
+    }
+}
+
+impl AnyUserData {
+    /// Returns `true` if the underlying host object has concrete type `T`.
+    pub fn is<T: 'static>(&self, lua: &Lua) -> bool {
+        let ud = lua.heap.get_userdata(self.id());
+        ud.data.borrow().is::<T>()
+    }
+
+    /// Returns the Lua type name of this UserData object.
+    pub fn type_name(&self, lua: &Lua) -> String {
+        lua.heap.get_userdata(self.id()).type_name.clone()
+    }
+
+    /// Immutably borrows the underlying host object of type `T`.
+    pub fn borrow<T: 'static, R, F: FnOnce(&T) -> R>(&self, lua: &Lua, f: F) -> LuaResult<R> {
+        let ud = lua.heap.get_userdata(self.id());
+        let borrowed = ud
+            .data
+            .try_borrow()
+            .map_err(|_| LuaError::runtime("userdata is already mutably borrowed".to_string()))?;
+        let Some(typed) = borrowed.downcast_ref::<T>() else {
+            return Err(LuaError::type_error(std::any::type_name::<T>(), "userdata"));
+        };
+        Ok(f(typed))
+    }
+
+    /// Mutably borrows the underlying host object of type `T`.
+    pub fn borrow_mut<T: 'static, R, F: FnOnce(&mut T) -> R>(
+        &self,
+        lua: &mut Lua,
+        f: F,
+    ) -> LuaResult<R> {
+        let ud = lua.heap.get_userdata(self.id());
+        let mut borrowed = ud
+            .data
+            .try_borrow_mut()
+            .map_err(|_| LuaError::runtime("userdata is already borrowed".to_string()))?;
+        let Some(typed) = borrowed.downcast_mut::<T>() else {
+            return Err(LuaError::type_error(std::any::type_name::<T>(), "userdata"));
+        };
+        Ok(f(typed))
+    }
+
+    /// Returns this UserData's metatable, if any.
+    pub fn metatable(&self, lua: &Lua) -> Option<crate::Table> {
+        lua.heap
+            .get_userdata(self.id())
+            .metatable
+            .map(|id| lua.root_table(id))
+    }
+
+    /// Sets or clears this UserData's metatable.
+    pub fn set_metatable(&self, lua: &mut Lua, mt: Option<&crate::Table>) -> LuaResult<()> {
+        lua.heap.get_userdata_mut(self.id()).metatable = mt.map(|t| t.id());
+        Ok(())
+    }
+}

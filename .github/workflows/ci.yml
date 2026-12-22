@@ -35,8 +35,11 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
-      - name: Run tests
+      - name: Run tests (default features)
         run: fero test --check -D warnings
+
+      - name: Run tests (all features)
+        run: fero test --all-features --check -D warnings
 
       - name: Check examples
         run: fero check --examples -D warnings
@@ -50,6 +53,6 @@ jobs:
       - name: Check cross-platform targets
         if: runner.os == 'Linux'
         run: |
-          fero check -D warnings --target linux-x64
-          fero check -D warnings --target windows-x64
-          fero check -D warnings --target js-wasm32
+          fero check --all-features -D warnings --target linux-x64
+          fero check --all-features -D warnings --target windows-x64
+          fero check --all-features -D warnings --target js-wasm32

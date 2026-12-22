@@ -1,26 +1,45 @@
-//! Minimal example demonstrating Lua evaluation, host functions, tables, and
-//! sandbox instruction limits.
+//! Minimal example demonstrating Lua 5.4 evaluation, typed host callbacks,
+//! generic table/function handles, declarative `UserData`, and sandbox limits.
 
 use lua::prelude::*;
 
+struct Counter {
+    value: i64,
+}
+
+impl UserData for Counter {
+    fn type_name() -> &'static str {
+        "Counter"
+    }
+
+    fn add_methods(methods: &mut UserDataMethods<Self>) {
+        methods.add_method("get", |_, this, ()| Ok(this.value));
+        methods.add_method_mut("add", |_, this, delta: i64| {
+            this.value += delta;
+            Ok(this.value)
+        });
+        methods.add_meta_method("__tostring", |_, this, ()| {
+            Ok(format!("Counter({})", this.value))
+        });
+    }
+}
+
 fn main() -> LuaResult<()> {
-    let mut vm = Lua::new()?;
-    vm.set_instruction_limit(Some(100_000));
+    let mut lua = Lua::new()?;
+    lua.set_instruction_limit(Some(100_000));
 
-    // 1. Evaluate a Lua expression
-    let sum = vm.eval("1 + 2 * 3")?;
-    println!("1 + 2 * 3 = {}", sum);
+    // 1. Generic expression evaluation & multi-returns
+    let sum: i64 = lua.eval("1 + 2 * 3")?;
+    let (q, r): (i64, i64) = lua.eval("17 // 5, 17 % 5")?;
+    println!("1 + 2 * 3 = {}, 17 // 5 = {} rem {}", sum, q, r);
 
-    // 2. Register a Fero host function and call it from Lua
-    vm.set_function("greet", |ctx| {
-        let name = ctx.arg_str(0)?;
-        Ok(vec![Value::from(format!("Hello, {}!", name))])
-    })?;
-    let msg = vm.eval("greet('Fero')")?;
+    // 2. Typed host callbacks (automatic argument unpacking & return conversion)
+    lua.set_function("greet", |_, name: String| Ok(format!("Hello, {}!", name)))?;
+    let msg: String = lua.eval("greet('Fero')")?;
     println!("{}", msg);
 
-    // 3. Define a Lua function and invoke it from Fero
-    vm.exec(
+    // 3. Call a Lua function from Fero
+    lua.exec(
         r#"
         function fib(n)
             if n < 2 then return n end
@@ -28,20 +47,27 @@ fn main() -> LuaResult<()> {
         end
         "#,
     )?;
-    let fib_fn = vm.get_global("fib")?.as_function().expect("fib").clone();
-    let fib10 = vm.call(&fib_fn, &[Value::from(10)])?;
-    println!("fib(10) = {}", fib10[0]);
+    let fib: Function = lua.get_global("fib")?;
+    let fib10: i64 = fib.call(&mut lua, 10)?;
+    println!("fib(10) = {}", fib10);
 
-    // 4. Pass a table between Fero and Lua
-    let cfg = vm.create_table()?;
-    vm.table_set(&cfg, Value::from("width"), Value::from(1280))?;
-    vm.table_set(&cfg, Value::from("height"), Value::from(720))?;
-    vm.set_global("config", Value::Table(cfg))?;
-    let pixels = vm.eval("config.width * config.height")?;
+    // 4. Generic table operations
+    let cfg = lua.create_table()?;
+    cfg.set(&mut lua, "width", 1280)?;
+    cfg.set(&mut lua, "height", 720)?;
+    lua.set_global("config", &cfg)?;
+    let pixels: i64 = lua.eval("config.width * config.height")?;
     println!("pixels = {}", pixels);
 
-    // 5. Sandbox stops infinite loops safely
-    let err = vm.exec("while true do end");
+    // 5. Declarative UserData with methods & metamethods
+    let counter = lua.create_userdata(Counter { value: 10 })?;
+    lua.set_global("c", counter)?;
+    let next: i64 = lua.eval("c:add(5)")?;
+    let desc: String = lua.eval("tostring(c)")?;
+    println!("{} -> {}", desc, next);
+
+    // 6. Sandbox stops infinite loops safely
+    let err = lua.exec("while true do end");
     println!("infinite loop -> {:?}", err);
 
     Ok(())

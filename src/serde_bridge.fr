@@ -1,0 +1,706 @@
+//! Optional `serde` integration converting any `Serialize` / `DeserializeOwned` Fero type
+//! directly to and from Lua [`Value`]s and [`Table`]s.
+
+use std::fmt;
+
+use serde::{
+    Serialize,
+    de::{
+        self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess,
+        VariantAccess, Visitor,
+    },
+    ser::{
+        self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+        SerializeTupleStruct, SerializeTupleVariant, Serializer,
+    },
+};
+
+use crate::{Lua, LuaError, LuaResult, Table, Value, value::float_to_int_exact};
+
+impl ser::Error for LuaError {
+    fn custom<T: fmt::Display>(msg: T) -> LuaError {
+        LuaError::runtime(msg.to_string())
+    }
+}
+
+impl de::Error for LuaError {
+    fn custom<T: fmt::Display>(msg: T) -> LuaError {
+        LuaError::runtime(msg.to_string())
+    }
+}
+
+/// Serializes any [`Serialize`] value into a Lua [`Value`].
+pub(crate) fn to_value<T: Serialize + ?Sized>(lua: &mut Lua, value: &T) -> LuaResult<Value> {
+    value.serialize(LuaSerializer { lua })
+}
+
+/// Deserializes a Lua [`Value`] into any [`DeserializeOwned`] type.
+pub(crate) fn from_value<T: DeserializeOwned>(lua: &mut Lua, value: Value) -> LuaResult<T> {
+    T::deserialize(LuaDeserializer { lua, value })
+}
+
+// ============================================================================
+// Serializer: Fero -> Lua Value
+// ============================================================================
+
+struct LuaSerializer<'a> {
+    lua: &'a mut Lua,
+}
+
+impl<'a> Serializer for LuaSerializer<'a> {
+    type Ok = Value;
+    type Error = LuaError;
+    type SerializeSeq = LuaSeqSerializer<'a>;
+    type SerializeTuple = LuaSeqSerializer<'a>;
+    type SerializeTupleStruct = LuaSeqSerializer<'a>;
+    type SerializeTupleVariant = LuaTupleVariantSerializer<'a>;
+    type SerializeMap = LuaMapSerializer<'a>;
+    type SerializeStruct = LuaMapSerializer<'a>;
+    type SerializeStructVariant = LuaStructVariantSerializer<'a>;
+
+    fn serialize_bool(self, v: bool) -> LuaResult<Value> {
+        Ok(Value::Bool(v))
+    }
+
+    fn serialize_i64(self, v: i64) -> LuaResult<Value> {
+        Ok(Value::Int(v))
+    }
+
+    fn serialize_u64(self, v: u64) -> LuaResult<Value> {
+        if v <= (i64::MAX as u64) {
+            Ok(Value::Int(v as i64))
+        } else {
+            Ok(Value::Float(v as f64))
+        }
+    }
+
+    fn serialize_f64(self, v: f64) -> LuaResult<Value> {
+        Ok(Value::Float(v))
+    }
+
+    fn serialize_str(self, v: &str) -> LuaResult<Value> {
+        Ok(Value::String(v.as_bytes().to_vec()))
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> LuaResult<Value> {
+        Ok(Value::String(v.to_vec()))
+    }
+
+    fn serialize_none(self) -> LuaResult<Value> {
+        Ok(Value::Nil)
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> LuaResult<Value> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> LuaResult<Value> {
+        Ok(Value::Nil)
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> LuaResult<Value> {
+        Ok(Value::Nil)
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+    ) -> LuaResult<Value> {
+        Ok(Value::String(variant.as_bytes().to_vec()))
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        value: &T,
+    ) -> LuaResult<Value> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+        value: &T,
+    ) -> LuaResult<Value> {
+        let tbl = self.lua.create_table_with_capacity(0, 1)?;
+        let inner = value.serialize(LuaSerializer { lua: self.lua })?;
+        tbl.raw_set(self.lua, variant, inner)?;
+        Ok(Value::Table(tbl))
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> LuaResult<LuaSeqSerializer<'a>> {
+        let table = self.lua.create_table_with_capacity(len.unwrap_or(0), 0)?;
+        Ok(LuaSeqSerializer {
+            lua: self.lua,
+            table,
+            next_idx: 1,
+        })
+    }
+
+    fn serialize_tuple(self, len: usize) -> LuaResult<LuaSeqSerializer<'a>> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_struct(self, _name: &str, len: usize) -> LuaResult<LuaSeqSerializer<'a>> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+        len: usize,
+    ) -> LuaResult<LuaTupleVariantSerializer<'a>> {
+        let table = self.lua.create_table_with_capacity(len, 0)?;
+        Ok(LuaTupleVariantSerializer {
+            lua: self.lua,
+            variant: variant.to_string(),
+            table,
+            next_idx: 1,
+        })
+    }
+
+    fn serialize_map(self, len: Option<usize>) -> LuaResult<LuaMapSerializer<'a>> {
+        let table = self.lua.create_table_with_capacity(0, len.unwrap_or(0))?;
+        Ok(LuaMapSerializer {
+            lua: self.lua,
+            table,
+            next_key: None,
+        })
+    }
+
+    fn serialize_struct(self, _name: &str, len: usize) -> LuaResult<LuaMapSerializer<'a>> {
+        self.serialize_map(Some(len))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &str,
+        _variant_index: u32,
+        variant: &str,
+        len: usize,
+    ) -> LuaResult<LuaStructVariantSerializer<'a>> {
+        let table = self.lua.create_table_with_capacity(0, len)?;
+        Ok(LuaStructVariantSerializer {
+            lua: self.lua,
+            variant: variant.to_string(),
+            table,
+        })
+    }
+}
+
+struct LuaSeqSerializer<'a> {
+    lua: &'a mut Lua,
+    table: Table,
+    next_idx: i64,
+}
+
+impl<'a> SerializeSeq for LuaSeqSerializer<'a> {
+    type Ok = Value;
+    type Error = LuaError;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> LuaResult<()> {
+        let v = value.serialize(LuaSerializer { lua: self.lua })?;
+        let idx = self.next_idx;
+        self.next_idx += 1;
+        self.table.raw_set(self.lua, idx, v)
+    }
+
+    fn end(self) -> LuaResult<Value> {
+        Ok(Value::Table(self.table))
+    }
+}
+
+impl<'a> SerializeTuple for LuaSeqSerializer<'a> {
+    type Ok = Value;
+    type Error = LuaError;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> LuaResult<()> {
+        SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> LuaResult<Value> {
+        Ok(Value::Table(self.table))
+    }
+}
+
+impl<'a> SerializeTupleStruct for LuaSeqSerializer<'a> {
+    type Ok = Value;
+    type Error = LuaError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> LuaResult<()> {
+        SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> LuaResult<Value> {
+        Ok(Value::Table(self.table))
+    }
+}
+
+struct LuaTupleVariantSerializer<'a> {
+    lua: &'a mut Lua,
+    variant: String,
+    table: Table,
+    next_idx: i64,
+}
+
+impl<'a> SerializeTupleVariant for LuaTupleVariantSerializer<'a> {
+    type Ok = Value;
+    type Error = LuaError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> LuaResult<()> {
+        let v = value.serialize(LuaSerializer { lua: self.lua })?;
+        let idx = self.next_idx;
+        self.next_idx += 1;
+        self.table.raw_set(self.lua, idx, v)
+    }
+
+    fn end(self) -> LuaResult<Value> {
+        let outer = self.lua.create_table_with_capacity(0, 1)?;
+        outer.raw_set(self.lua, self.variant, self.table)?;
+        Ok(Value::Table(outer))
+    }
+}
+
+struct LuaMapSerializer<'a> {
+    lua: &'a mut Lua,
+    table: Table,
+    next_key: Option<Value>,
+}
+
+impl<'a> SerializeMap for LuaMapSerializer<'a> {
+    type Ok = Value;
+    type Error = LuaError;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> LuaResult<()> {
+        let k = key.serialize(LuaSerializer { lua: self.lua })?;
+        self.next_key = Some(k);
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> LuaResult<()> {
+        let Some(k) = self.next_key.take() else {
+            return Err(LuaError::runtime(
+                "serialize_value called before serialize_key".to_string(),
+            ));
+        };
+        let v = value.serialize(LuaSerializer { lua: self.lua })?;
+        self.table.raw_set(self.lua, k, v)
+    }
+
+    fn end(self) -> LuaResult<Value> {
+        Ok(Value::Table(self.table))
+    }
+}
+
+impl<'a> SerializeStruct for LuaMapSerializer<'a> {
+    type Ok = Value;
+    type Error = LuaError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> LuaResult<()> {
+        let v = value.serialize(LuaSerializer { lua: self.lua })?;
+        self.table.raw_set(self.lua, key, v)
+    }
+
+    fn end(self) -> LuaResult<Value> {
+        Ok(Value::Table(self.table))
+    }
+}
+
+struct LuaStructVariantSerializer<'a> {
+    lua: &'a mut Lua,
+    variant: String,
+    table: Table,
+}
+
+impl<'a> SerializeStructVariant for LuaStructVariantSerializer<'a> {
+    type Ok = Value;
+    type Error = LuaError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> LuaResult<()> {
+        let v = value.serialize(LuaSerializer { lua: self.lua })?;
+        self.table.raw_set(self.lua, key, v)
+    }
+
+    fn end(self) -> LuaResult<Value> {
+        let outer = self.lua.create_table_with_capacity(0, 1)?;
+        outer.raw_set(self.lua, self.variant, self.table)?;
+        Ok(Value::Table(outer))
+    }
+}
+
+// ============================================================================
+// Deserializer: Lua Value -> Fero
+// ============================================================================
+
+struct LuaDeserializer<'a> {
+    lua: &'a mut Lua,
+    value: Value,
+}
+
+fn table_looks_like_seq(lua: &Lua, tbl: &Table) -> bool {
+    let inner = lua.heap.get_table(tbl.id());
+    if inner.live_hash > 0 {
+        return false;
+    }
+    true
+}
+
+fn read_seq_values(lua: &mut Lua, tbl: &Table) -> LuaResult<Vec<Value>> {
+    let len = tbl.raw_len(lua);
+    let mut items = Vec::with_capacity(len);
+    for i in 1..=len {
+        let v: Value = tbl.raw_get(lua, i as i64)?;
+        items.push(v);
+    }
+    Ok(items)
+}
+
+impl<'de, 'a> Deserializer<'de> for LuaDeserializer<'a> {
+    type Error = LuaError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> LuaResult<V::Value> {
+        match self.value {
+            Value::Nil => visitor.visit_unit(),
+            Value::Bool(b) => visitor.visit_bool(b),
+            Value::Int(i) => visitor.visit_i64(i),
+            Value::Float(f) => visitor.visit_f64(f),
+            Value::String(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => visitor.visit_string(s),
+                Err(e) => visitor.visit_byte_buf(e.into_bytes()),
+            },
+            Value::Table(tbl) => {
+                if table_looks_like_seq(self.lua, &tbl) {
+                    let items = read_seq_values(self.lua, &tbl)?;
+                    visitor.visit_seq(LuaSeqAccess {
+                        lua: self.lua,
+                        items,
+                        pos: 0,
+                    })
+                } else {
+                    let entries: Vec<(Value, Value)> = tbl.pairs(self.lua)?;
+                    visitor.visit_map(LuaMapAccess {
+                        lua: self.lua,
+                        entries,
+                        pos: 0,
+                        pending_val: None,
+                    })
+                }
+            }
+            other => Err(LuaError::type_error(
+                "serializable Lua value",
+                other.type_name(),
+            )),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> LuaResult<V::Value> {
+        if self.value.is_nil() {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> LuaResult<V::Value> {
+        if self.value.is_nil() {
+            visitor.visit_unit()
+        } else {
+            Err(LuaError::type_error("nil", self.value.type_name()))
+        }
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> LuaResult<V::Value> {
+        self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> LuaResult<V::Value> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> LuaResult<V::Value> {
+        match self.value {
+            Value::Int(i) => visitor.visit_i64(i),
+            Value::Float(f) => {
+                if let Some(i) = float_to_int_exact(f) {
+                    visitor.visit_i64(i)
+                } else {
+                    visitor.visit_f64(f)
+                }
+            }
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> LuaResult<V::Value> {
+        match self.value {
+            Value::Int(i) if i >= 0 => visitor.visit_u64(i as u64),
+            Value::Float(f) if f >= 0.0 => {
+                if let Some(i) = float_to_int_exact(f) {
+                    if i >= 0 {
+                        return visitor.visit_u64(i as u64);
+                    }
+                }
+                visitor.visit_f64(f)
+            }
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> LuaResult<V::Value> {
+        match self.value {
+            Value::String(bytes) => visitor.visit_byte_buf(bytes),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> LuaResult<V::Value> {
+        self.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> LuaResult<V::Value> {
+        match self.value {
+            Value::Table(tbl) => {
+                let items = read_seq_values(self.lua, &tbl)?;
+                visitor.visit_seq(LuaSeqAccess {
+                    lua: self.lua,
+                    items,
+                    pos: 0,
+                })
+            }
+            other => Err(LuaError::type_error("table", other.type_name())),
+        }
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(self, _len: usize, visitor: V) -> LuaResult<V::Value> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        visitor: V,
+    ) -> LuaResult<V::Value> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> LuaResult<V::Value> {
+        match self.value {
+            Value::Table(tbl) => {
+                let entries: Vec<(Value, Value)> = tbl.pairs(self.lua)?;
+                visitor.visit_map(LuaMapAccess {
+                    lua: self.lua,
+                    entries,
+                    pos: 0,
+                    pending_val: None,
+                })
+            }
+            other => Err(LuaError::type_error("table", other.type_name())),
+        }
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> LuaResult<V::Value> {
+        self.deserialize_map(visitor)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> LuaResult<V::Value> {
+        match self.value {
+            Value::String(bytes) => {
+                let s = String::from_utf8(bytes).map_err(|_| {
+                    LuaError::runtime("enum variant is not valid UTF-8".to_string())
+                })?;
+                visitor.visit_enum(LuaEnumAccess {
+                    lua: self.lua,
+                    variant: s,
+                    payload: None,
+                })
+            }
+            Value::Table(tbl) => {
+                let mut entries: Vec<(Value, Value)> = tbl.pairs(self.lua)?;
+                if entries.len() != 1 {
+                    return Err(LuaError::runtime(
+                        "expected single-entry table for enum variant".to_string(),
+                    ));
+                }
+                let (k, v) = entries.remove(0);
+                let variant = match k {
+                    Value::String(bytes) => String::from_utf8(bytes).map_err(|_| {
+                        LuaError::runtime("enum variant key is not valid UTF-8".to_string())
+                    })?,
+                    other => return Err(LuaError::type_error("string", other.type_name())),
+                };
+                visitor.visit_enum(LuaEnumAccess {
+                    lua: self.lua,
+                    variant,
+                    payload: Some(v),
+                })
+            }
+            other => Err(LuaError::type_error("string or table", other.type_name())),
+        }
+    }
+}
+
+struct LuaSeqAccess<'a> {
+    lua: &'a mut Lua,
+    items: Vec<Value>,
+    pos: usize,
+}
+
+impl<'de, 'a> SeqAccess<'de> for LuaSeqAccess<'a> {
+    type Error = LuaError;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> LuaResult<Option<T::Value>> {
+        if self.pos >= self.items.len() {
+            return Ok(None);
+        }
+        let val = std::mem::replace(&mut self.items[self.pos], Value::Nil);
+        self.pos += 1;
+        let out = seed.deserialize(LuaDeserializer {
+            lua: self.lua,
+            value: val,
+        })?;
+        Ok(Some(out))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.items.len() - self.pos)
+    }
+}
+
+struct LuaMapAccess<'a> {
+    lua: &'a mut Lua,
+    entries: Vec<(Value, Value)>,
+    pos: usize,
+    pending_val: Option<Value>,
+}
+
+impl<'de, 'a> MapAccess<'de> for LuaMapAccess<'a> {
+    type Error = LuaError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> LuaResult<Option<K::Value>> {
+        if self.pos >= self.entries.len() {
+            return Ok(None);
+        }
+        let k = std::mem::replace(&mut self.entries[self.pos].0, Value::Nil);
+        let v = std::mem::replace(&mut self.entries[self.pos].1, Value::Nil);
+        self.pos += 1;
+        self.pending_val = Some(v);
+        let out = seed.deserialize(LuaDeserializer {
+            lua: self.lua,
+            value: k,
+        })?;
+        Ok(Some(out))
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> LuaResult<V::Value> {
+        let val = self.pending_val.take().unwrap_or(Value::Nil);
+        seed.deserialize(LuaDeserializer {
+            lua: self.lua,
+            value: val,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.entries.len() - self.pos)
+    }
+}
+
+struct LuaEnumAccess<'a> {
+    lua: &'a mut Lua,
+    variant: String,
+    payload: Option<Value>,
+}
+
+impl<'de, 'a> EnumAccess<'de> for LuaEnumAccess<'a> {
+    type Error = LuaError;
+    type Variant = LuaVariantAccess<'a>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> LuaResult<(V::Value, LuaVariantAccess<'a>)> {
+        let LuaEnumAccess {
+            lua,
+            variant,
+            payload,
+        } = self;
+        let v = seed.deserialize(LuaDeserializer {
+            lua: &mut *lua,
+            value: Value::String(variant.into_bytes()),
+        })?;
+        Ok((v, LuaVariantAccess { lua, payload }))
+    }
+}
+
+struct LuaVariantAccess<'a> {
+    lua: &'a mut Lua,
+    payload: Option<Value>,
+}
+
+impl<'de, 'a> VariantAccess<'de> for LuaVariantAccess<'a> {
+    type Error = LuaError;
+
+    fn unit_variant(self) -> LuaResult<()> {
+        match self.payload {
+            None | Some(Value::Nil) => Ok(()),
+            Some(other) => Err(LuaError::type_error("unit variant", other.type_name())),
+        }
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> LuaResult<T::Value> {
+        let val = self.payload.unwrap_or(Value::Nil);
+        seed.deserialize(LuaDeserializer {
+            lua: self.lua,
+            value: val,
+        })
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> LuaResult<V::Value> {
+        let val = self.payload.unwrap_or(Value::Nil);
+        LuaDeserializer {
+            lua: self.lua,
+            value: val,
+        }
+        .deserialize_tuple(len, visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> LuaResult<V::Value> {
+        let val = self.payload.unwrap_or(Value::Nil);
+        LuaDeserializer {
+            lua: self.lua,
+            value: val,
+        }
+        .deserialize_struct("", fields, visitor)
+    }
+}

@@ -120,3 +120,5 @@ impl fmt::Display for LuaError {
         }
     }
 }
+
+impl std::error::Error for LuaError {}

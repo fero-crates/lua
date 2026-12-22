@@ -1,10 +1,10 @@
 //! Lua 5.4 bytecode virtual machine, metamethod dispatch, stackful coroutines,
 //! `<close>` unwinding, garbage collection integration, and sandbox enforcement.
 
-use std::{cell::RefCell, collections::HashMap, fmt::Write as _, rc::Rc};
+use std::{any::TypeId, cell::RefCell, collections::HashMap, fmt::Write as _, rc::Rc};
 
 use crate::{
-    CallContext, Value,
+    MultiValue, Value,
     bytecode::{MULTRET, Op},
     compiler::compile_chunk,
     error::{LuaError, LuaResult},
@@ -21,8 +21,10 @@ use crate::{
 const MAX_TAG_LOOP: usize = 2000;
 const MAX_CALL_DEPTH: usize = 200;
 
-/// Host function callback stored inside the VM.
-pub(crate) type HostFn = Rc<RefCell<dyn FnMut(&mut CallContext<'_>) -> LuaResult<Vec<Value>>>>;
+/// Host function callback stored inside the VM (uses stack-first `MultiValue` buffers for
+/// zero-allocation invocation on common calls).
+pub(crate) type HostFn =
+    Rc<RefCell<dyn FnMut(&mut Lua, &mut MultiValue, &mut MultiValue) -> LuaResult<()>>>;
 
 /// Custom print output handler.
 pub(crate) type PrintHandler = Rc<RefCell<dyn FnMut(&str)>>;
@@ -126,8 +128,9 @@ pub(crate) struct FrameTarget {
     pub(crate) pcall_handler: Option<GcValue>,
 }
 
-/// Core Lua 5.4 virtual machine state.
-pub(crate) struct Vm {
+/// Sandboxed Lua 5.4 virtual machine with Mark-Sweep GC, full standard library,
+/// generic host interop, and stackful coroutines.
+pub struct Lua {
     pub(crate) heap: GcHeap,
     pub(crate) globals: usize,
     pub(crate) registry: usize,
@@ -135,6 +138,7 @@ pub(crate) struct Vm {
     pub(crate) current_thread: usize,
     pub(crate) caller_threads: Vec<usize>,
     pub(crate) type_mts: TypeMetatables,
+    pub(crate) userdata_mts: Vec<(TypeId, usize)>,
     pub(crate) host_fns: HashMap<usize, HostFn>,
     pub(crate) next_host_fn_id: usize,
     pub(crate) print_handler: Option<PrintHandler>,
@@ -153,8 +157,11 @@ pub(crate) struct Vm {
     pub(crate) field_cache: [FieldCache; 64],
 }
 
-impl Vm {
-    pub(crate) fn new(enabled_libs: u32) -> LuaResult<Vm> {
+/// Internal alias preserved for `stdlib` modules.
+pub(crate) type Vm = Lua;
+
+impl Lua {
+    pub(crate) fn new_vm(enabled_libs: u32) -> LuaResult<Lua> {
         let mut heap = GcHeap::new();
         let globals = heap.alloc_table(0, 64)?;
         let registry = heap.alloc_table(0, 16)?;
@@ -166,7 +173,7 @@ impl Vm {
             .get_table_mut(globals)
             .raw_set(GcValue::Str(g_key), GcValue::Table(globals));
 
-        let mut vm = Vm {
+        let mut vm = Lua {
             heap,
             globals,
             registry,
@@ -174,6 +181,7 @@ impl Vm {
             current_thread: main_thread,
             caller_threads: Vec::new(),
             type_mts: TypeMetatables::default(),
+            userdata_mts: Vec::new(),
             host_fns: HashMap::new(),
             next_host_fn_id: 1,
             print_handler: None,
@@ -244,7 +252,7 @@ impl Vm {
         self.heap.alloc_func(LuaFunc::Builtin { id, upvalues })
     }
 
-    pub(crate) fn collect_garbage(&mut self) {
+    pub(crate) fn run_gc(&mut self) {
         let mut roots = vec![
             GcValue::Table(self.globals),
             GcValue::Table(self.registry),
@@ -270,6 +278,9 @@ impl Vm {
             roots.push(GcValue::Table(mt));
         }
         if let Some(mt) = self.type_mts.thread_mt {
+            roots.push(GcValue::Table(mt));
+        }
+        for &(_, mt) in self.userdata_mts.iter() {
             roots.push(GcValue::Table(mt));
         }
         if let Some(mt) = self.file_mt {
@@ -298,7 +309,7 @@ impl Vm {
 
     pub(crate) fn maybe_gc(&mut self) {
         if self.heap.should_collect() {
-            self.collect_garbage();
+            self.run_gc();
         }
     }
 
@@ -474,26 +485,46 @@ impl Vm {
         let Some(cb) = self.host_fns.get(&hid).cloned() else {
             return Err(VmError::runtime("dead host function".to_string()));
         };
-        let host_args: Vec<Value> = args.iter().map(|&v| self.gc_to_value(v)).collect();
+        let mut in_buf = MultiValue::new();
+        for &v in args {
+            in_buf.push_back(self.gc_to_value(v));
+        }
+        let mut out_buf = MultiValue::new();
         self.pending_host_yield = None;
         let res = {
-            let mut ctx = CallContext::new(self, host_args);
-            let mut borrowed = cb.borrow_mut();
-            (borrowed)(&mut ctx)
+            let Ok(mut borrowed) = cb.try_borrow_mut() else {
+                return Err(VmError::runtime(
+                    "re-entrant call into an already active host closure".to_string(),
+                ));
+            };
+            (borrowed)(&mut *self, &mut in_buf, &mut out_buf)
         };
         if let Some(yield_vals) = self.pending_host_yield.take() {
             return Ok(NativeOutcome::Yield(yield_vals));
         }
-        match res {
-            Ok(vals) => {
-                let mut out = Vec::with_capacity(vals.len());
-                for v in vals {
+        res.map_err(VmError::from_lua_error)?;
+        match out_buf.len() {
+            0 => Ok(NativeOutcome::Return0),
+            1 => {
+                let v0 = out_buf.pop_front().unwrap_or(Value::Nil);
+                let g0 = self.value_to_gc(&v0).map_err(VmError::from_lua_error)?;
+                Ok(NativeOutcome::Return1(g0))
+            }
+            2 => {
+                let v0 = out_buf.pop_front().unwrap_or(Value::Nil);
+                let v1 = out_buf.pop_front().unwrap_or(Value::Nil);
+                let g0 = self.value_to_gc(&v0).map_err(VmError::from_lua_error)?;
+                let g1 = self.value_to_gc(&v1).map_err(VmError::from_lua_error)?;
+                Ok(NativeOutcome::Return2(g0, g1))
+            }
+            n => {
+                let mut out = Vec::with_capacity(n);
+                while let Some(v) = out_buf.pop_front() {
                     let gv = self.value_to_gc(&v).map_err(VmError::from_lua_error)?;
                     out.push(gv);
                 }
                 Ok(NativeOutcome::Return(out))
             }
-            Err(e) => Err(VmError::from_lua_error(e)),
         }
     }
 

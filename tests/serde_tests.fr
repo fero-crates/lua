@@ -1,0 +1,94 @@
+//! Tests for optional `serde` integration (`Lua::to_value` / `Lua::from_value`).
+
+#[cfg(feature = "serde")]
+use std::collections::BTreeMap;
+
+#[cfg(feature = "serde")]
+use lua::prelude::*;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "serde")]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+enum Action {
+    Idle,
+    Move(f64, f64),
+    Attack { target: String, power: i64 },
+}
+
+#[cfg(feature = "serde")]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct GameConfig {
+    title: String,
+    width: u32,
+    height: u32,
+    fullscreen: bool,
+    tags: Vec<String>,
+    bonus: Option<i64>,
+    scores: BTreeMap<String, i64>,
+    action: Action,
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn test_serde_roundtrip_struct_enum_and_lua_mutation() {
+    let mut lua = Lua::new().unwrap();
+    let mut scores = BTreeMap::new();
+    scores.insert("alice".to_string(), 120);
+    scores.insert("bob".to_string(), 95);
+
+    let cfg = GameConfig {
+        title: "Starfall".to_string(),
+        width: 1920,
+        height: 1080,
+        fullscreen: true,
+        tags: vec!["rpg".to_string(), "moddable".to_string()],
+        bonus: Some(42),
+        scores,
+        action: Action::Attack {
+            target: "Dragon".to_string(),
+            power: 99,
+        },
+    };
+
+    let val = lua.to_value(&cfg).unwrap();
+    lua.set_global("cfg", val).unwrap();
+
+    // Verify Lua sees natural tables, 1-based arrays, and externally tagged enums
+    assert_eq!(lua.eval::<String>("cfg.title").unwrap(), "Starfall");
+    assert_eq!(lua.eval::<i64>("cfg.width").unwrap(), 1920);
+    assert_eq!(lua.eval::<String>("cfg.tags[1]").unwrap(), "rpg");
+    assert_eq!(lua.eval::<String>("cfg.tags[2]").unwrap(), "moddable");
+    assert_eq!(lua.eval::<i64>("cfg.scores.alice").unwrap(), 120);
+    assert_eq!(
+        lua.eval::<String>("cfg.action.Attack.target").unwrap(),
+        "Dragon"
+    );
+
+    // Mutate inside Lua and deserialize back into Fero struct
+    lua.exec(
+        r#"
+        cfg.width = 2560
+        cfg.bonus = nil
+        cfg.tags[3] = "fast"
+        cfg.action = { Move = { 1.5, -2.5 } }
+        "#,
+    )
+    .unwrap();
+
+    let tbl: Table = lua.get_global("cfg").unwrap();
+    let updated: GameConfig = lua.from_value(tbl).unwrap();
+    assert_eq!(updated.width, 2560);
+    assert_eq!(updated.bonus, None);
+    assert_eq!(
+        updated.tags,
+        vec!["rpg".to_string(), "moddable".to_string(), "fast".to_string()]
+    );
+    assert_eq!(updated.action, Action::Move(1.5, -2.5));
+
+    // Unit enum variant roundtrip
+    let idle_val = lua.to_value(&Action::Idle).unwrap();
+    assert_eq!(idle_val.as_str(), Some("Idle"));
+    let idle_back: Action = lua.from_value(idle_val).unwrap();
+    assert_eq!(idle_back, Action::Idle);
+}

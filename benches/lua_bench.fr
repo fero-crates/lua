@@ -7,8 +7,8 @@ use lua::prelude::*;
 
 #[bench]
 fn bench_numeric_for_loop(b: &mut Bencher) {
-    let mut vm = Lua::new().expect("vm");
-    let f = vm
+    let mut lua = Lua::new().expect("vm");
+    let f = lua
         .load(
             r#"
             local sum = 0
@@ -21,15 +21,15 @@ fn bench_numeric_for_loop(b: &mut Bencher) {
         )
         .expect("compile");
     b.iter(|| {
-        let r = vm.call(&f, &[]).expect("run");
-        assert_eq!(r[0].as_int(), Some(50_005_000));
+        let r: i64 = f.call(&mut lua, ()).expect("run");
+        assert_eq!(r, 50_005_000);
     });
 }
 
 #[bench]
 fn bench_recursive_fib(b: &mut Bencher) {
-    let mut vm = Lua::new().expect("vm");
-    vm.exec(
+    let mut lua = Lua::new().expect("vm");
+    lua.exec(
         r#"
         function fib(n)
             if n < 2 then return n end
@@ -38,18 +38,17 @@ fn bench_recursive_fib(b: &mut Bencher) {
         "#,
     )
     .expect("exec");
-    let f = vm.get_global("fib").expect("fib");
-    let func = f.as_function().expect("fn").clone();
+    let func: Function = lua.get_global("fib").expect("fib");
     b.iter(|| {
-        let r = vm.call(&func, &[Value::from(18)]).expect("run");
-        assert_eq!(r[0].as_int(), Some(2584));
+        let r: i64 = func.call(&mut lua, 18).expect("run");
+        assert_eq!(r, 2584);
     });
 }
 
 #[bench]
 fn bench_table_operations(b: &mut Bencher) {
-    let mut vm = Lua::new().expect("vm");
-    let f = vm
+    let mut lua = Lua::new().expect("vm");
+    let f = lua
         .load(
             r#"
             local t = {}
@@ -67,15 +66,15 @@ fn bench_table_operations(b: &mut Bencher) {
         )
         .expect("compile");
     b.iter(|| {
-        let r = vm.call(&f, &[]).expect("run");
-        assert_eq!(r[0].as_int(), Some(375_750));
+        let r: i64 = f.call(&mut lua, ()).expect("run");
+        assert_eq!(r, 375_750);
     });
 }
 
 #[bench]
 fn bench_pattern_gsub(b: &mut Bencher) {
-    let mut vm = Lua::new().expect("vm");
-    let f = vm
+    let mut lua = Lua::new().expect("vm");
+    let f = lua
         .load(
             r#"
             local s = "alpha=10, beta=20, gamma=30, delta=40"
@@ -86,15 +85,15 @@ fn bench_pattern_gsub(b: &mut Bencher) {
         )
         .expect("compile");
     b.iter(|| {
-        let r = vm.call(&f, &[]).expect("run");
-        assert_eq!(r[0].as_int(), Some(4));
+        let r: i64 = f.call(&mut lua, ()).expect("run");
+        assert_eq!(r, 4);
     });
 }
 
 #[bench]
 fn bench_pattern_gsub_100(b: &mut Bencher) {
-    let mut vm = Lua::new().expect("vm");
-    let f = vm
+    let mut lua = Lua::new().expect("vm");
+    let f = lua
         .load(
             r#"
             local s = "alpha=10, beta=20, gamma=30, delta=40"
@@ -109,7 +108,7 @@ fn bench_pattern_gsub_100(b: &mut Bencher) {
         )
         .expect("compile");
     b.iter(|| {
-        let r = vm.call(&f, &[]).expect("run");
-        assert_eq!(r[0].as_int(), Some(400));
+        let r: i64 = f.call(&mut lua, ()).expect("run");
+        assert_eq!(r, 400);
     });
 }

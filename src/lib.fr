@@ -1,41 +1,50 @@
 //! A pure-Fero, zero-dependency, sandboxed Lua 5.4 bytecode virtual machine
-//! built for game modding, embedded scripting, and cross-platform runtimes
-//! (Linux, macOS, Windows, and `js-wasm32`).
+//! with generic Rust/Fero ↔ Lua type conversions, declarative [`UserData`] bindings,
+//! stackful coroutines, and optional `serde` integration.
 //!
 //! # Highlights
 //!
 //! - **Full Lua 5.4 language**: 64-bit integers & IEEE-754 floats, byte-safe strings, hybrid
 //!   tables, closures & upvalues, all metamethods, `<const>` & `<close>` variables,
 //!   `goto`/`::label::`, varargs, multi-returns, proper tail calls, and stackful coroutines.
-//! - **Mark-Sweep Garbage Collector**: collects cyclic tables, closures, coroutines, and
-//!   unreferenced host callbacks with configurable memory ceilings.
+//! - **Ergonomic generic host API (zero `RefCell`)**: [`IntoLua`], [`FromLua`], [`IntoLuaMulti`],
+//!   and [`FromLuaMulti`] automatically map primitives, strings, `Option`, `Vec`, `HashMap`,
+//!   tuples, and Lua handles across [`Lua::eval`], [`Lua::set_function`], [`Table::get`],
+//!   [`Table::set`], [`Function::call`], and [`Thread::resume`].
+//! - **Declarative [`UserData`]**: implement [`UserData`] once for a Fero struct to get automatic
+//!   type-checked methods, metamethods, and cached metatables.
 //! - **Sandbox-first design**: [`Lua::new`] installs [`StdLib::SAFE`] (omitting filesystem, OS
 //!   process, and shell access), supports instruction budgets ([`Lua::set_instruction_limit`]),
-//!   memory budgets ([`Lua::set_memory_limit`]), custom `print` sinks, and in-memory virtual
-//!   modules for `require`.
-//! - **Ergonomic host interop**: bind host closures with [`Lua::set_function`], expose typed host
-//!   objects via [`Lua::create_userdata`] + metatables, and suspend Lua coroutines directly from
-//!   host callbacks with [`CallContext::yield_values`].
+//!   memory budgets ([`Lua::set_memory_limit`]), custom `print` sinks, and virtual modules for
+//!   `require`.
+//! - **Optional `serde` feature**: enable `features = ["serde"]` for [`Lua::to_value`] and
+//!   [`Lua::from_value`] to convert any `Serialize` / `DeserializeOwned` type directly to and from
+//!   Lua tables.
 //!
 //! # Quick Start
 //!
 //! ```fero
 //! use lua::prelude::*;
 //!
-//! let mut vm = Lua::new().unwrap();
-//! vm.set_instruction_limit(Some(100_000));
-//! vm.set_memory_limit(Some(4 * 1024 * 1024));
+//! let mut lua = Lua::new().unwrap();
+//! lua.set_instruction_limit(Some(100_000));
 //!
-//! // Expose a host API function to game mods
-//! vm.set_function("deal_damage", |ctx| {
-//!     let target = ctx.arg_str(0)?;
-//!     let amount = ctx.arg_int(1)?;
-//!     Ok(vec![Value::from(format!("{} took {} damage", target, amount))])
-//! })
-//! .unwrap();
+//! // Typed host callbacks with automatic argument unpacking & return conversion
+//! lua.set_function("add", |_, (a, b): (i64, i64)| Ok(a + b))
+//!     .unwrap();
+//! lua.set_function("greet", |_, name: String| Ok(format!("Hello, {}!", name)))
+//!     .unwrap();
 //!
-//! let result = vm.eval("deal_damage('Slime', 42)").unwrap();
-//! assert_eq!(result.as_str(), Some("Slime took 42 damage"));
+//! let sum: i64 = lua.eval("add(20, 22)").unwrap();
+//! assert_eq!(sum, 42);
+//! let msg: String = lua.eval("greet('Fero')").unwrap();
+//! assert_eq!(msg, "Hello, Fero!");
+//!
+//! // Generic table & function handles
+//! let cfg = lua.create_table().unwrap();
+//! cfg.set(&mut lua, "width", 1280).unwrap();
+//! let width: i64 = cfg.get(&mut lua, "width").unwrap();
+//! assert_eq!(width, 1280);
 //! ```
 
 #![deny(missing_docs)]
@@ -43,27 +52,37 @@
 mod ast;
 mod bytecode;
 mod compiler;
+mod conversion;
 mod error;
 mod lexer;
 mod parser;
 mod pattern;
+#[cfg(feature = "serde")]
+mod serde_bridge;
 mod stdlib;
+mod userdata;
 mod value;
 mod vm;
 
 use std::{cell::RefCell, fmt, ops::BitOr, rc::Rc};
 
-pub use crate::error::{LuaError, LuaResult};
+pub use crate::{
+    conversion::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, LuaBytes, MultiValue, Variadic},
+    error::{LuaError, LuaResult},
+    userdata::{UserData, UserDataMethods},
+    vm::Lua,
+};
 use crate::{
     value::{GcValue, LuaThread, LuaUserData, RootRegistry, RootToken},
-    vm::Vm,
+    vm::{HostFn, ModuleLoader, PrintHandler},
 };
 
 /// Curated imports for working with the Lua 5.4 VM.
 pub mod prelude {
     pub use crate::{
-        CallContext, FunctionRef, Lua, LuaError, LuaResult, StdLib, TableRef, ThreadRef,
-        UserDataRef, Value,
+        AnyUserData, FromLua, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Lua, LuaBytes,
+        LuaError, LuaResult, MultiValue, StdLib, Table, Thread, UserData, UserDataMethods, Value,
+        Variadic,
     };
 }
 
@@ -78,73 +97,58 @@ pub struct StdLib(u32);
 impl StdLib {
     /// No standard libraries installed.
     pub const NONE: StdLib = StdLib(0);
-    /// Safe core globals (`pairs`, `ipairs`, `pcall`, `xpcall`, `tostring`, `tonumber`, `load`,
-    /// etc.).
-    pub const BASE: StdLib = StdLib(stdlib::LIB_BASE);
-    /// Full `math` library with deterministic `xoshiro256**` PRNG.
-    pub const MATH: StdLib = StdLib(stdlib::LIB_MATH);
-    /// Full `table` library (`insert`, `remove`, `sort`, `concat`, `move`, `pack`, `unpack`).
-    pub const TABLE: StdLib = StdLib(stdlib::LIB_TABLE);
-    /// Full `string` library (pattern matching, `format`, `pack`/`unpack`, string metatable).
-    pub const STRING: StdLib = StdLib(stdlib::LIB_STRING);
-    /// Full `utf8` library (`char`, `codes`, `codepoint`, `len`, `offset`, `charpattern`).
-    pub const UTF8: StdLib = StdLib(stdlib::LIB_UTF8);
-    /// Full `coroutine` library (`create`, `resume`, `yield`, `wrap`, `status`, `running`,
-    /// `close`).
-    pub const COROUTINE: StdLib = StdLib(stdlib::LIB_COROUTINE);
-    /// Sandboxed `package` library & `require` backed by virtual modules and `package.preload`.
-    pub const PACKAGE: StdLib = StdLib(stdlib::LIB_PACKAGE);
-    /// Safe read-only time subset of `os` (`os.clock`, `os.time`, `os.difftime`, `os.date`).
-    pub const OS_TIME: StdLib = StdLib(stdlib::LIB_OS_TIME);
-    /// Privileged filesystem `io` library plus `loadfile` and `dofile` (disabled by default).
-    pub const IO: StdLib = StdLib(stdlib::LIB_IO);
-    /// Privileged full `os` library (`os.getenv`, `os.remove`, `os.rename`, `os.execute`,
-    /// `os.exit`).
-    pub const OS: StdLib = StdLib(stdlib::LIB_OS | stdlib::LIB_OS_TIME);
-    /// Safe introspection subset of `debug` (`debug.traceback`, `debug.getmetatable`,
-    /// `debug.setmetatable`).
-    pub const DEBUG: StdLib = StdLib(stdlib::LIB_DEBUG);
+    /// Core `base` library (`assert`, `error`, `pcall`, `xpcall`, `pairs`, `ipairs`, `next`,
+    /// `select`, `tonumber`, `tostring`, `type`, `rawget`, `rawset`, `rawequal`, `rawlen`,
+    /// `getmetatable`, `setmetatable`, `load`, `print`, `warn`, `collectgarbage`).
+    pub const BASE: StdLib = StdLib(1 << 0);
+    /// Deterministic `math` library (`xoshiro256**` PRNG, trig, integer/float helpers).
+    pub const MATH: StdLib = StdLib(1 << 1);
+    /// `table` library (`insert`, `remove`, `move`, `concat`, `pack`, `unpack`, `sort`).
+    pub const TABLE: StdLib = StdLib(1 << 2);
+    /// `string` library (including Lua 5.4 patterns, `format`, `pack`/`unpack`/`packsize`).
+    pub const STRING: StdLib = StdLib(1 << 3);
+    /// `utf8` library (`char`, `charpattern`, `codes`, `codepoint`, `len`, `offset`).
+    pub const UTF8: StdLib = StdLib(1 << 4);
+    /// `coroutine` library (`create`, `resume`, `yield`, `wrap`, `status`, `running`,
+    /// `isyieldable`, `close`).
+    pub const COROUTINE: StdLib = StdLib(1 << 5);
+    /// Virtual in-memory `package` / `require` library (uses host-registered modules only).
+    pub const PACKAGE: StdLib = StdLib(1 << 6);
+    /// Safe time-only subset of `os` (`os.clock`, `os.time`, `os.difftime`, `os.date`).
+    pub const OS_TIME: StdLib = StdLib(1 << 7);
+    /// Native filesystem `io` library (opt-in; disabled by default).
+    pub const IO: StdLib = StdLib(1 << 8);
+    /// Full `os` library including `getenv`, `remove`, `rename`, `tmpname`, `execute`, `exit`
+    /// (opt-in; disabled by default).
+    pub const OS: StdLib = StdLib(1 << 9);
+    /// Safe introspection subset of `debug` (`traceback`, `getinfo`, `getmetatable`,
+    /// `setmetatable`, `getupvalue`, `setupvalue`, `upvalueid`, `upvaluejoin`).
+    pub const DEBUG: StdLib = StdLib(1 << 10);
 
-    /// Default sandbox-safe library set (`BASE | MATH | TABLE | STRING | UTF8 | COROUTINE |
-    /// PACKAGE`).
+    /// Default sandbox-safe standard library set (`BASE | MATH | TABLE | STRING | UTF8 |
+    /// COROUTINE | PACKAGE`).
     pub const SAFE: StdLib = StdLib(
-        stdlib::LIB_BASE
-            | stdlib::LIB_MATH
-            | stdlib::LIB_TABLE
-            | stdlib::LIB_STRING
-            | stdlib::LIB_UTF8
-            | stdlib::LIB_COROUTINE
-            | stdlib::LIB_PACKAGE,
+        StdLib::BASE.0
+            | StdLib::MATH.0
+            | StdLib::TABLE.0
+            | StdLib::STRING.0
+            | StdLib::UTF8.0
+            | StdLib::COROUTINE.0
+            | StdLib::PACKAGE.0,
     );
 
-    /// All libraries including privileged `IO`, `OS`, and `DEBUG`.
-    pub const ALL: StdLib = StdLib(
-        stdlib::LIB_BASE
-            | stdlib::LIB_MATH
-            | stdlib::LIB_TABLE
-            | stdlib::LIB_STRING
-            | stdlib::LIB_UTF8
-            | stdlib::LIB_COROUTINE
-            | stdlib::LIB_PACKAGE
-            | stdlib::LIB_OS_TIME
-            | stdlib::LIB_IO
-            | stdlib::LIB_OS
-            | stdlib::LIB_DEBUG,
-    );
+    /// All standard libraries including `IO`, `OS`, `OS_TIME`, and `DEBUG`.
+    pub const ALL: StdLib =
+        StdLib(StdLib::SAFE.0 | StdLib::OS_TIME.0 | StdLib::IO.0 | StdLib::OS.0 | StdLib::DEBUG.0);
 
-    /// Returns the union of two [`StdLib`] flag sets.
-    pub const fn union(self, other: StdLib) -> StdLib {
-        StdLib(self.0 | other.0)
+    /// Returns the underlying bitmask.
+    pub fn bits(self) -> u32 {
+        self.0
     }
 
-    /// Returns `true` if all flags in `other` are present in `self`.
-    pub const fn contains(self, other: StdLib) -> bool {
+    /// Returns `true` if all flags in `other` are enabled in `self`.
+    pub fn contains(self, other: StdLib) -> bool {
         (self.0 & other.0) == other.0
-    }
-
-    /// Returns `self` with all flags in `other` cleared.
-    pub const fn remove(self, other: StdLib) -> StdLib {
-        StdLib(self.0 & !other.0)
     }
 }
 
@@ -156,110 +160,299 @@ impl BitOr for StdLib {
     }
 }
 
-/// GC-rooted handle to a Lua table managed by a [`Lua`] VM.
+/// GC-rooted handle to a Lua table.
+///
+/// The referenced table stays alive across garbage collection cycles for as long as any clone
+/// of this handle exists.
 #[derive(Clone)]
-pub struct TableRef {
-    root: Rc<RootToken>,
+pub struct Table {
+    token: Rc<RootToken>,
 }
 
-impl TableRef {
-    fn id(&self) -> usize {
-        match self.root.val {
+impl Table {
+    pub(crate) fn id(&self) -> usize {
+        match self.token.val {
             GcValue::Table(id) => id,
             _ => unreachable!(),
         }
     }
-}
 
-impl fmt::Debug for TableRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TableRef(0x{:08x})", self.id())
+    /// Reads `table[key]` invoking any `__index` metamethod and converting the result to `V`.
+    pub fn get<K: IntoLua, V: FromLua>(&self, lua: &mut Lua, key: K) -> LuaResult<V> {
+        let kv = key.into_lua(lua)?;
+        let gk = lua.value_to_gc(&kv)?;
+        let gv = lua
+            .get_index(GcValue::Table(self.id()), gk)
+            .map_err(|ve| lua.attach_traceback(ve))?;
+        let val = lua.gc_to_value(gv);
+        V::from_lua(val, lua)
+    }
+
+    /// Writes `table[key] = value` invoking any `__newindex` metamethod.
+    pub fn set<K: IntoLua, V: IntoLua>(&self, lua: &mut Lua, key: K, value: V) -> LuaResult<()> {
+        let kv = key.into_lua(lua)?;
+        let vv = value.into_lua(lua)?;
+        let gk = lua.value_to_gc(&kv)?;
+        let gv = lua.value_to_gc(&vv)?;
+        lua.set_index(GcValue::Table(self.id()), gk, gv)
+            .map_err(|ve| lua.attach_traceback(ve))
+    }
+
+    /// Reads `table[key]` bypassing metamethods (`rawget`).
+    pub fn raw_get<K: IntoLua, V: FromLua>(&self, lua: &mut Lua, key: K) -> LuaResult<V> {
+        let kv = key.into_lua(lua)?;
+        let gk = lua.value_to_gc(&kv)?;
+        let gv = lua.heap.get_table(self.id()).raw_get(gk);
+        let val = lua.gc_to_value(gv);
+        V::from_lua(val, lua)
+    }
+
+    /// Writes `table[key] = value` bypassing metamethods (`rawset`).
+    pub fn raw_set<K: IntoLua, V: IntoLua>(
+        &self,
+        lua: &mut Lua,
+        key: K,
+        value: V,
+    ) -> LuaResult<()> {
+        let kv = key.into_lua(lua)?;
+        let vv = value.into_lua(lua)?;
+        let gk = lua.value_to_gc(&kv)?;
+        let gv = lua.value_to_gc(&vv)?;
+        lua.heap
+            .get_table_mut(self.id())
+            .raw_set(gk, gv)
+            .map_err(|m| LuaError::runtime(m.to_string()))?;
+        lua.heap.update_table_memory(self.id())
+    }
+
+    /// Returns the raw Lua sequence border length (`rawlen(table)`).
+    pub fn raw_len(&self, lua: &Lua) -> usize {
+        lua.heap.get_table(self.id()).raw_len()
+    }
+
+    /// Collects all live `(key, value)` entries in the table converted to `(K, V)`.
+    pub fn pairs<K: FromLua, V: FromLua>(&self, lua: &mut Lua) -> LuaResult<Vec<(K, V)>> {
+        let raw_pairs: Vec<(Value, Value)> = {
+            let tbl = lua.heap.get_table(self.id());
+            let mut items = Vec::with_capacity(tbl.array.len() + tbl.live_hash);
+            for (i, &v) in tbl.array.iter().enumerate() {
+                if !v.is_nil() {
+                    items.push((Value::Int((i + 1) as i64), lua.gc_to_value(v)));
+                }
+            }
+            for e in tbl.entries.iter() {
+                if !e.value.is_nil() {
+                    items.push((lua.gc_to_value(e.key.to_gc()), lua.gc_to_value(e.value)));
+                }
+            }
+            items
+        };
+        let mut out = Vec::with_capacity(raw_pairs.len());
+        for (k, v) in raw_pairs {
+            out.push((K::from_lua(k, lua)?, V::from_lua(v, lua)?));
+        }
+        Ok(out)
+    }
+
+    /// Returns this table's metatable, if any.
+    pub fn metatable(&self, lua: &Lua) -> Option<Table> {
+        lua.heap
+            .get_table(self.id())
+            .metatable
+            .map(|id| lua.root_table(id))
+    }
+
+    /// Sets or clears this table's metatable.
+    pub fn set_metatable(&self, lua: &mut Lua, mt: Option<&Table>) -> LuaResult<()> {
+        lua.heap.get_table_mut(self.id()).metatable = mt.map(|t| t.id());
+        Ok(())
     }
 }
 
-impl PartialEq for TableRef {
-    fn eq(&self, other: &TableRef) -> bool {
+impl fmt::Debug for Table {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Table(0x{:08x})", self.id())
+    }
+}
+
+impl PartialEq for Table {
+    fn eq(&self, other: &Table) -> bool {
         self.id() == other.id()
     }
 }
 
-/// GC-rooted handle to a Lua function (closure, built-in, or host callback).
+/// GC-rooted handle to a callable Lua function (closure, built-in, or host callback).
 #[derive(Clone)]
-pub struct FunctionRef {
-    root: Rc<RootToken>,
+pub struct Function {
+    token: Rc<RootToken>,
 }
 
-impl FunctionRef {
-    fn id(&self) -> usize {
-        match self.root.val {
+impl Function {
+    pub(crate) fn id(&self) -> usize {
+        match self.token.val {
             GcValue::Func(id) => id,
             _ => unreachable!(),
         }
     }
-}
 
-impl fmt::Debug for FunctionRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FunctionRef(0x{:08x})", self.id())
+    /// Invokes this Lua function with arguments `args` and converts the return values to `R`.
+    ///
+    /// Pass `()` for zero arguments, a single value for one argument, or a tuple `(a, b, ...)`
+    /// for multiple arguments. Uses stack buffers with zero heap allocations for calls with
+    /// `<= 8` arguments and return values.
+    pub fn call<A: IntoLuaMulti, R: FromLuaMulti>(&self, lua: &mut Lua, args: A) -> LuaResult<R> {
+        let mut arg_mv = MultiValue::new();
+        args.push_into_multi(lua, &mut arg_mv)?;
+        let n = arg_mv.len();
+        let rets = if n <= 8 {
+            let mut gc_buf = [GcValue::Nil; 8];
+            for i in 0..n {
+                let v = arg_mv.pop_front().unwrap_or(Value::Nil);
+                gc_buf[i] = lua.value_to_gc(&v)?;
+            }
+            lua.call_top_level(GcValue::Func(self.id()), &gc_buf[..n])?
+        } else {
+            let mut gc_args = Vec::with_capacity(n);
+            while let Some(v) = arg_mv.pop_front() {
+                gc_args.push(lua.value_to_gc(&v)?);
+            }
+            lua.call_top_level(GcValue::Func(self.id()), &gc_args)?
+        };
+        let mut ret_mv = MultiValue::new();
+        for gv in rets {
+            ret_mv.push_back(lua.gc_to_value(gv));
+        }
+        R::from_lua_multi(&mut ret_mv, lua)
     }
 }
 
-impl PartialEq for FunctionRef {
-    fn eq(&self, other: &FunctionRef) -> bool {
+impl fmt::Debug for Function {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Function(0x{:08x})", self.id())
+    }
+}
+
+impl PartialEq for Function {
+    fn eq(&self, other: &Function) -> bool {
         self.id() == other.id()
     }
 }
 
-/// GC-rooted handle to a Lua coroutine (thread).
+/// GC-rooted handle to a Lua coroutine (stackful thread).
 #[derive(Clone)]
-pub struct ThreadRef {
-    root: Rc<RootToken>,
+pub struct Thread {
+    token: Rc<RootToken>,
 }
 
-impl ThreadRef {
-    fn id(&self) -> usize {
-        match self.root.val {
+impl Thread {
+    pub(crate) fn id(&self) -> usize {
+        match self.token.val {
             GcValue::Thread(id) => id,
             _ => unreachable!(),
         }
     }
-}
 
-impl fmt::Debug for ThreadRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ThreadRef(0x{:08x})", self.id())
+    /// Resumes this coroutine with `args`, returning the yielded or final return values as `R`.
+    ///
+    /// Returns `Err` if the coroutine raises an uncaught Lua error or cannot be resumed.
+    pub fn resume<A: IntoLuaMulti, R: FromLuaMulti>(&self, lua: &mut Lua, args: A) -> LuaResult<R> {
+        let mut arg_mv = MultiValue::new();
+        args.push_into_multi(lua, &mut arg_mv)?;
+        let n = arg_mv.len();
+        lua.instruction_count = 0;
+        let (ok, vals) = if n <= 8 {
+            let mut gc_buf = [GcValue::Nil; 8];
+            for i in 0..n {
+                let v = arg_mv.pop_front().unwrap_or(Value::Nil);
+                gc_buf[i] = lua.value_to_gc(&v)?;
+            }
+            lua.resume_coroutine(self.id(), &gc_buf[..n])
+                .map_err(|ve| lua.attach_traceback(ve))?
+        } else {
+            let mut gc_args = Vec::with_capacity(n);
+            while let Some(v) = arg_mv.pop_front() {
+                gc_args.push(lua.value_to_gc(&v)?);
+            }
+            lua.resume_coroutine(self.id(), &gc_args)
+                .map_err(|ve| lua.attach_traceback(ve))?
+        };
+        if !ok {
+            let err_val = vals.first().copied().unwrap_or(GcValue::Nil);
+            let msg = lua.tostring_value(err_val).map_or_else(
+                |_| "coroutine error".to_string(),
+                |b| String::from_utf8_lossy(&b).into_owned(),
+            );
+            return Err(LuaError::runtime(msg));
+        }
+        let mut ret_mv = MultiValue::new();
+        for gv in vals {
+            ret_mv.push_back(lua.gc_to_value(gv));
+        }
+        R::from_lua_multi(&mut ret_mv, lua)
+    }
+
+    /// Returns the coroutine status (`"suspended"`, `"running"`, `"normal"`, or `"dead"`).
+    pub fn status(&self, lua: &Lua) -> &'static str {
+        lua.heap.get_thread(self.id()).status_str()
+    }
+
+    /// Closes this coroutine, running any active `<close>` handlers.
+    pub fn close(&self, lua: &mut Lua) -> LuaResult<()> {
+        let (ok, err_opt) = lua
+            .close_coroutine(self.id())
+            .map_err(|ve| lua.attach_traceback(ve))?;
+        if ok {
+            Ok(())
+        } else {
+            let msg = err_opt.map_or_else(
+                || "error closing coroutine".to_string(),
+                |ev| {
+                    lua.tostring_value(ev).map_or_else(
+                        |_| "error closing coroutine".to_string(),
+                        |b| String::from_utf8_lossy(&b).into_owned(),
+                    )
+                },
+            );
+            Err(LuaError::runtime(msg))
+        }
     }
 }
 
-impl PartialEq for ThreadRef {
-    fn eq(&self, other: &ThreadRef) -> bool {
+impl fmt::Debug for Thread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Thread(0x{:08x})", self.id())
+    }
+}
+
+impl PartialEq for Thread {
+    fn eq(&self, other: &Thread) -> bool {
         self.id() == other.id()
     }
 }
 
-/// GC-rooted handle to a host-owned opaque UserData value.
+/// GC-rooted handle to a host-owned UserData object.
 #[derive(Clone)]
-pub struct UserDataRef {
-    root: Rc<RootToken>,
+pub struct AnyUserData {
+    token: Rc<RootToken>,
 }
 
-impl UserDataRef {
-    fn id(&self) -> usize {
-        match self.root.val {
+impl AnyUserData {
+    pub(crate) fn id(&self) -> usize {
+        match self.token.val {
             GcValue::UserData(id) => id,
             _ => unreachable!(),
         }
     }
 }
 
-impl fmt::Debug for UserDataRef {
+impl fmt::Debug for AnyUserData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "UserDataRef(0x{:08x})", self.id())
+        write!(f, "AnyUserData(0x{:08x})", self.id())
     }
 }
 
-impl PartialEq for UserDataRef {
-    fn eq(&self, other: &UserDataRef) -> bool {
+impl PartialEq for AnyUserData {
+    fn eq(&self, other: &AnyUserData) -> bool {
         self.id() == other.id()
     }
 }
@@ -278,13 +471,13 @@ pub enum Value {
     /// Lua byte string (arbitrary byte sequence; UTF-8 strings use [`Value::as_str`]).
     String(Vec<u8>),
     /// GC-rooted handle to a Lua table.
-    Table(TableRef),
+    Table(Table),
     /// GC-rooted handle to a Lua function.
-    Function(FunctionRef),
+    Function(Function),
     /// GC-rooted handle to a Lua coroutine.
-    Thread(ThreadRef),
+    Thread(Thread),
     /// GC-rooted handle to a host UserData object.
-    UserData(UserDataRef),
+    UserData(AnyUserData),
 }
 
 impl Value {
@@ -355,32 +548,32 @@ impl Value {
         }
     }
 
-    /// Extracts a [`TableRef`] if this value is [`Value::Table`].
-    pub fn as_table(&self) -> Option<&TableRef> {
+    /// Extracts a [`Table`] handle if this value is [`Value::Table`].
+    pub fn as_table(&self) -> Option<&Table> {
         match self {
             Value::Table(t) => Some(t),
             _ => None,
         }
     }
 
-    /// Extracts a [`FunctionRef`] if this value is [`Value::Function`].
-    pub fn as_function(&self) -> Option<&FunctionRef> {
+    /// Extracts a [`Function`] handle if this value is [`Value::Function`].
+    pub fn as_function(&self) -> Option<&Function> {
         match self {
             Value::Function(f) => Some(f),
             _ => None,
         }
     }
 
-    /// Extracts a [`ThreadRef`] if this value is [`Value::Thread`].
-    pub fn as_thread(&self) -> Option<&ThreadRef> {
+    /// Extracts a [`Thread`] handle if this value is [`Value::Thread`].
+    pub fn as_thread(&self) -> Option<&Thread> {
         match self {
             Value::Thread(t) => Some(t),
             _ => None,
         }
     }
 
-    /// Extracts a [`UserDataRef`] if this value is [`Value::UserData`].
-    pub fn as_userdata(&self) -> Option<&UserDataRef> {
+    /// Extracts an [`AnyUserData`] handle if this value is [`Value::UserData`].
+    pub fn as_userdata(&self) -> Option<&AnyUserData> {
         match self {
             Value::UserData(u) => Some(u),
             _ => None,
@@ -430,26 +623,26 @@ impl From<Vec<u8>> for Value {
     }
 }
 
-impl From<TableRef> for Value {
-    fn from(t: TableRef) -> Value {
+impl From<Table> for Value {
+    fn from(t: Table) -> Value {
         Value::Table(t)
     }
 }
 
-impl From<FunctionRef> for Value {
-    fn from(f: FunctionRef) -> Value {
+impl From<Function> for Value {
+    fn from(f: Function) -> Value {
         Value::Function(f)
     }
 }
 
-impl From<ThreadRef> for Value {
-    fn from(t: ThreadRef) -> Value {
+impl From<Thread> for Value {
+    fn from(t: Thread) -> Value {
         Value::Thread(t)
     }
 }
 
-impl From<UserDataRef> for Value {
-    fn from(u: UserDataRef) -> Value {
+impl From<AnyUserData> for Value {
+    fn from(u: AnyUserData) -> Value {
         Value::UserData(u)
     }
 }
@@ -460,659 +653,341 @@ impl fmt::Display for Value {
             Value::Nil => write!(f, "nil"),
             Value::Bool(b) => write!(f, "{}", b),
             Value::Int(i) => write!(f, "{}", i),
-            Value::Float(fl) => write!(f, "{}", crate::vm::format_lua_float(*fl)),
+            Value::Float(x) => write!(f, "{}", crate::vm::format_lua_float(*x)),
             Value::String(b) => write!(f, "{}", String::from_utf8_lossy(b)),
             Value::Table(t) => write!(f, "table: 0x{:08x}", t.id()),
-            Value::Function(fun) => write!(f, "function: 0x{:08x}", fun.id()),
+            Value::Function(func) => write!(f, "function: 0x{:08x}", func.id()),
             Value::Thread(th) => write!(f, "thread: 0x{:08x}", th.id()),
             Value::UserData(ud) => write!(f, "userdata: 0x{:08x}", ud.id()),
         }
     }
 }
 
-impl Vm {
-    pub(crate) fn gc_to_value(&self, val: GcValue) -> Value {
-        match val {
+impl Lua {
+    pub(crate) fn root_table(&self, id: usize) -> Table {
+        Table {
+            token: RootRegistry::pin(&self.heap.host_roots, GcValue::Table(id)),
+        }
+    }
+
+    pub(crate) fn root_func(&self, id: usize) -> Function {
+        Function {
+            token: RootRegistry::pin(&self.heap.host_roots, GcValue::Func(id)),
+        }
+    }
+
+    pub(crate) fn root_thread(&self, id: usize) -> Thread {
+        Thread {
+            token: RootRegistry::pin(&self.heap.host_roots, GcValue::Thread(id)),
+        }
+    }
+
+    pub(crate) fn root_userdata(&self, id: usize) -> AnyUserData {
+        AnyUserData {
+            token: RootRegistry::pin(&self.heap.host_roots, GcValue::UserData(id)),
+        }
+    }
+
+    pub(crate) fn gc_to_value(&self, v: GcValue) -> Value {
+        match v {
             GcValue::Nil => Value::Nil,
             GcValue::Bool(b) => Value::Bool(b),
             GcValue::Int(i) => Value::Int(i),
             GcValue::Float(f) => Value::Float(f),
             GcValue::Str(id) => Value::String(self.heap.get_string(id).to_vec()),
-            GcValue::Table(id) => Value::Table(TableRef {
-                root: RootRegistry::pin(&self.heap.host_roots, GcValue::Table(id)),
-            }),
-            GcValue::Func(id) => Value::Function(FunctionRef {
-                root: RootRegistry::pin(&self.heap.host_roots, GcValue::Func(id)),
-            }),
-            GcValue::Thread(id) => Value::Thread(ThreadRef {
-                root: RootRegistry::pin(&self.heap.host_roots, GcValue::Thread(id)),
-            }),
-            GcValue::UserData(id) => Value::UserData(UserDataRef {
-                root: RootRegistry::pin(&self.heap.host_roots, GcValue::UserData(id)),
-            }),
+            GcValue::Table(id) => Value::Table(self.root_table(id)),
+            GcValue::Func(id) => Value::Function(self.root_func(id)),
+            GcValue::Thread(id) => Value::Thread(self.root_thread(id)),
+            GcValue::UserData(id) => Value::UserData(self.root_userdata(id)),
         }
     }
 
-    pub(crate) fn value_to_gc(&mut self, val: &Value) -> LuaResult<GcValue> {
-        match val {
+    pub(crate) fn value_to_gc(&mut self, v: &Value) -> LuaResult<GcValue> {
+        match v {
             Value::Nil => Ok(GcValue::Nil),
             Value::Bool(b) => Ok(GcValue::Bool(*b)),
             Value::Int(i) => Ok(GcValue::Int(*i)),
             Value::Float(f) => Ok(GcValue::Float(*f)),
-            Value::String(b) => {
-                let id = self.heap.alloc_string(b.clone())?;
+            Value::String(bytes) => {
+                let id = self.heap.alloc_bytes(bytes)?;
                 Ok(GcValue::Str(id))
             }
             Value::Table(t) => Ok(GcValue::Table(t.id())),
             Value::Function(f) => Ok(GcValue::Func(f.id())),
-            Value::Thread(t) => Ok(GcValue::Thread(t.id())),
-            Value::UserData(u) => Ok(GcValue::UserData(u.id())),
-        }
-    }
-}
-
-/// Execution context passed to host functions registered with [`Lua::set_function`]
-/// or [`Lua::create_function`].
-pub struct CallContext<'a> {
-    vm: &'a mut Vm,
-    args: Vec<Value>,
-}
-
-impl<'a> CallContext<'a> {
-    pub(crate) fn new(vm: &'a mut Vm, args: Vec<Value>) -> CallContext<'a> {
-        CallContext { vm, args }
-    }
-
-    /// Returns all arguments passed from Lua.
-    pub fn args(&self) -> &[Value] {
-        &self.args
-    }
-
-    /// Returns the argument at 0-based `index`, or [`Value::Nil`] if omitted.
-    pub fn arg(&self, index: usize) -> Value {
-        self.args.get(index).cloned().unwrap_or(Value::Nil)
-    }
-
-    /// Extracts an integer argument at 0-based `index`, returning [`LuaError::TypeError`]
-    /// otherwise.
-    pub fn arg_int(&self, index: usize) -> LuaResult<i64> {
-        let v = self.arg(index);
-        v.as_int()
-            .ok_or_else(|| LuaError::type_error("integer", v.type_name()))
-    }
-
-    /// Extracts a floating-point argument at 0-based `index`, accepting integers as well.
-    pub fn arg_float(&self, index: usize) -> LuaResult<f64> {
-        let v = self.arg(index);
-        v.as_float()
-            .ok_or_else(|| LuaError::type_error("number", v.type_name()))
-    }
-
-    /// Extracts a UTF-8 string argument at 0-based `index`.
-    pub fn arg_str(&self, index: usize) -> LuaResult<String> {
-        let v = self.arg(index);
-        match v {
-            Value::String(b) => Ok(String::from_utf8_lossy(&b).to_string()),
-            _ => Err(LuaError::type_error("string", v.type_name())),
+            Value::Thread(th) => Ok(GcValue::Thread(th.id())),
+            Value::UserData(ud) => Ok(GcValue::UserData(ud.id())),
         }
     }
 
-    /// Extracts a raw byte string argument at 0-based `index`.
-    pub fn arg_bytes(&self, index: usize) -> LuaResult<Vec<u8>> {
-        let v = self.arg(index);
-        match v {
-            Value::String(b) => Ok(b),
-            _ => Err(LuaError::type_error("string", v.type_name())),
-        }
+    /// Creates a new sandboxed Lua 5.4 VM with [`StdLib::SAFE`] installed.
+    pub fn new() -> LuaResult<Lua> {
+        Lua::with_libs(StdLib::SAFE)
     }
 
-    /// Evaluates Lua truthiness of the argument at 0-based `index`.
-    pub fn arg_bool(&self, index: usize) -> bool {
-        self.arg(index).is_truthy()
+    /// Creates a new Lua 5.4 VM with an explicit [`StdLib`] library mask.
+    pub fn with_libs(libs: StdLib) -> LuaResult<Lua> {
+        Lua::new_vm(libs.bits())
     }
 
-    /// Extracts a [`TableRef`] argument at 0-based `index`.
-    pub fn arg_table(&self, index: usize) -> LuaResult<TableRef> {
-        let v = self.arg(index);
-        match v {
-            Value::Table(t) => Ok(t),
-            _ => Err(LuaError::type_error("table", v.type_name())),
-        }
-    }
-
-    /// Extracts a [`FunctionRef`] argument at 0-based `index`.
-    pub fn arg_function(&self, index: usize) -> LuaResult<FunctionRef> {
-        let v = self.arg(index);
-        match v {
-            Value::Function(f) => Ok(f),
-            _ => Err(LuaError::type_error("function", v.type_name())),
-        }
-    }
-
-    /// Extracts a [`UserDataRef`] argument at 0-based `index`.
-    pub fn arg_userdata(&self, index: usize) -> LuaResult<UserDataRef> {
-        let v = self.arg(index);
-        match v {
-            Value::UserData(u) => Ok(u),
-            _ => Err(LuaError::type_error("userdata", v.type_name())),
-        }
-    }
-
-    /// Allocates a new empty Lua table.
-    pub fn create_table(&mut self) -> LuaResult<TableRef> {
-        let id = self.vm.heap.alloc_table(0, 0)?;
-        Ok(TableRef {
-            root: RootRegistry::pin(&self.vm.heap.host_roots, GcValue::Table(id)),
-        })
-    }
-
-    /// Reads a field from `table` (respecting `__index` metamethods).
-    pub fn table_get(&mut self, table: &TableRef, key: impl Into<Value>) -> LuaResult<Value> {
-        let k = self.vm.value_to_gc(&key.into())?;
-        let v = self
-            .vm
-            .get_index(GcValue::Table(table.id()), k)
-            .map_err(|ve| self.vm.attach_traceback(ve))?;
-        Ok(self.vm.gc_to_value(v))
-    }
-
-    /// Writes a field into `table` (respecting `__newindex` metamethods).
-    pub fn table_set(
-        &mut self,
-        table: &TableRef,
-        key: impl Into<Value>,
-        val: impl Into<Value>,
-    ) -> LuaResult<()> {
-        let k = self.vm.value_to_gc(&key.into())?;
-        let v = self.vm.value_to_gc(&val.into())?;
-        self.vm
-            .set_index(GcValue::Table(table.id()), k, v)
-            .map_err(|ve| self.vm.attach_traceback(ve))
-    }
-
-    /// Allocates a host-owned [`UserDataRef`] wrapping `data` with optional metatable.
-    pub fn create_userdata<T: 'static>(
-        &mut self,
-        type_name: &str,
-        data: T,
-        metatable: Option<&TableRef>,
-    ) -> LuaResult<UserDataRef> {
-        let ud = LuaUserData {
-            type_name: type_name.to_string(),
-            data: Rc::new(RefCell::new(data)),
-            metatable: metatable.map(|t| t.id()),
-            user_values: Vec::new(),
-        };
-        let id = self.vm.heap.alloc_userdata(ud)?;
-        Ok(UserDataRef {
-            root: RootRegistry::pin(&self.vm.heap.host_roots, GcValue::UserData(id)),
-        })
-    }
-
-    /// Borrows the typed Rust/Fero payload inside `ud` immutably.
-    pub fn with_userdata<T: 'static, R>(
-        &self,
-        ud: &UserDataRef,
-        f: impl FnOnce(&T) -> R,
-    ) -> LuaResult<R> {
-        let slot = self.vm.heap.get_userdata(ud.id());
-        let borrowed = slot.data.borrow();
-        let Some(typed) = borrowed.downcast_ref::<T>() else {
-            return Err(LuaError::type_error("matching userdata", "userdata"));
-        };
-        Ok(f(typed))
-    }
-
-    /// Borrows the typed Rust/Fero payload inside `ud` mutably.
-    pub fn with_userdata_mut<T: 'static, R>(
-        &self,
-        ud: &UserDataRef,
-        f: impl FnOnce(&mut T) -> R,
-    ) -> LuaResult<R> {
-        let slot = self.vm.heap.get_userdata(ud.id());
-        let mut borrowed = slot.data.borrow_mut();
-        let Some(typed) = borrowed.downcast_mut::<T>() else {
-            return Err(LuaError::type_error("matching userdata", "userdata"));
-        };
-        Ok(f(typed))
-    }
-
-    /// Reads a global variable by name.
-    pub fn get_global(&mut self, name: &str) -> LuaResult<Value> {
-        let key = self.vm.heap.alloc_str(name)?;
-        let val = self
-            .vm
-            .get_index(GcValue::Table(self.vm.globals), GcValue::Str(key))
-            .map_err(|ve| self.vm.attach_traceback(ve))?;
-        Ok(self.vm.gc_to_value(val))
-    }
-
-    /// Sets a global variable by name.
-    pub fn set_global(&mut self, name: &str, val: impl Into<Value>) -> LuaResult<()> {
-        let key = self.vm.heap.alloc_str(name)?;
-        let gv = self.vm.value_to_gc(&val.into())?;
-        self.vm
-            .set_index(GcValue::Table(self.vm.globals), GcValue::Str(key), gv)
-            .map_err(|ve| self.vm.attach_traceback(ve))
-    }
-
-    /// Calls a Lua function re-entrantly from inside this host callback.
-    pub fn call(&mut self, func: &FunctionRef, args: &[Value]) -> LuaResult<Vec<Value>> {
-        let mut gc_args = Vec::with_capacity(args.len());
-        for a in args {
-            gc_args.push(self.vm.value_to_gc(a)?);
-        }
-        let rets = self
-            .vm
-            .call_value(GcValue::Func(func.id()), &gc_args)
-            .map_err(|ve| self.vm.attach_traceback(ve))?;
-        Ok(rets.into_iter().map(|v| self.vm.gc_to_value(v)).collect())
-    }
-
-    /// Suspends the currently running Lua coroutine, yielding `values` back to the caller of
-    /// `coroutine.resume` or [`Lua::resume_thread`].
+    /// Sets a maximum bytecode instruction budget per top-level call / resume.
     ///
-    /// This enables game scripting APIs such as `wait(seconds)` or `move_to(x, y)` to pause a
-    /// Lua mod coroutine cleanly and resume it on a later game tick.
+    /// Exceeding this budget raises an uncatchable [`LuaError::InstructionLimit`] that cannot
+    /// be suppressed by Lua `pcall` or `xpcall`.
+    pub fn set_instruction_limit(&mut self, limit: Option<u64>) {
+        self.instruction_limit = limit;
+    }
+
+    /// Returns the number of instructions executed during the most recent call.
+    pub fn instruction_count(&self) -> u64 {
+        self.instruction_count
+    }
+
+    /// Sets an approximate heap memory ceiling (in bytes) for GC-managed Lua objects.
+    ///
+    /// Exceeding this budget triggers a GC cycle first and, if still over budget, raises an
+    /// uncatchable [`LuaError::MemoryLimit`].
+    pub fn set_memory_limit(&mut self, limit: Option<usize>) {
+        self.heap.memory_limit = limit;
+    }
+
+    /// Returns the estimated live heap memory usage in bytes.
+    pub fn used_memory(&self) -> usize {
+        self.heap.memory_bytes
+    }
+
+    /// Runs a full Mark-Sweep garbage collection cycle immediately.
+    pub fn collect_garbage(&mut self) {
+        self.run_gc();
+    }
+
+    /// Installs a custom sink for Lua's `print(...)` function (defaults to stdout).
+    pub fn set_print_handler<F: FnMut(&str) + 'static>(&mut self, handler: F) {
+        let cb: PrintHandler = Rc::new(RefCell::new(handler));
+        self.print_handler = Some(cb);
+    }
+
+    /// Registers a sandboxed in-memory Lua module loadable via `require(name)`.
+    pub fn register_module(&mut self, name: &str, source: &str) {
+        self.virtual_modules
+            .insert(name.to_string(), source.to_string());
+    }
+
+    /// Installs a dynamic virtual module loader callback invoked by `require(name)`.
+    pub fn set_module_loader<F: FnMut(&str) -> Option<String> + 'static>(&mut self, loader: F) {
+        let cb: ModuleLoader = Rc::new(RefCell::new(loader));
+        self.custom_loader = Some(cb);
+    }
+
+    /// Requests that the currently executing Lua coroutine yield with `values` when the
+    /// enclosing host callback returns.
     ///
     /// # Example
     ///
     /// ```fero
     /// use lua::prelude::*;
     ///
-    /// let mut vm = Lua::new().unwrap();
-    /// vm.set_function("wait", |ctx| {
-    ///     let secs = ctx.arg_float(0)?;
-    ///     ctx.yield_values(vec![Value::from(secs)])
+    /// let mut lua = Lua::new().unwrap();
+    /// lua.set_function("wait", |lua, secs: f64| {
+    ///     lua.yield_values(secs)?;
+    ///     Ok(())
     /// })
     /// .unwrap();
-    /// let f = vm.load("wait(1.5); return 'resumed'", "ai.lua").unwrap();
-    /// let co = vm.create_thread(&f).unwrap();
-    /// let (ok, yielded) = vm.resume_thread(&co, &[]).unwrap();
-    /// assert!(ok && yielded[0].as_float() == Some(1.5));
-    /// let (ok2, done) = vm.resume_thread(&co, &[]).unwrap();
-    /// assert!(ok2 && done[0].as_str() == Some("resumed"));
+    ///
+    /// let func = lua
+    ///     .load("local dt = wait(1.5); return dt * 2", "ai.lua")
+    ///     .unwrap();
+    /// let co = lua.create_thread(&func).unwrap();
+    /// let yielded: f64 = co.resume(&mut lua, ()).unwrap();
+    /// assert_eq!(yielded, 1.5);
+    /// assert_eq!(co.status(&lua), "suspended");
+    /// let done: f64 = co.resume(&mut lua, 10.0).unwrap();
+    /// assert_eq!(done, 20.0);
+    /// assert_eq!(co.status(&lua), "dead");
     /// ```
-    pub fn yield_values(&mut self, values: Vec<Value>) -> LuaResult<Vec<Value>> {
-        let mut gc_vals = Vec::with_capacity(values.len());
-        for v in values {
-            gc_vals.push(self.vm.value_to_gc(&v)?);
+    pub fn yield_values<A: IntoLuaMulti>(&mut self, values: A) -> LuaResult<()> {
+        let mut mv = MultiValue::new();
+        values.push_into_multi(self, &mut mv)?;
+        let mut out = Vec::with_capacity(mv.len());
+        while let Some(v) = mv.pop_front() {
+            out.push(self.value_to_gc(&v)?);
         }
-        self.vm.pending_host_yield = Some(gc_vals);
-        Ok(Vec::new())
-    }
-}
-
-/// A sandboxed Lua 5.4 virtual machine instance.
-pub struct Lua {
-    vm: Vm,
-}
-
-impl Lua {
-    /// Creates a new Lua 5.4 VM initialized with [`StdLib::SAFE`].
-    pub fn new() -> LuaResult<Lua> {
-        Lua::with_libs(StdLib::SAFE)
-    }
-
-    /// Creates a new Lua 5.4 VM with an explicit set of standard libraries.
-    pub fn with_libs(libs: StdLib) -> LuaResult<Lua> {
-        Ok(Lua {
-            vm: Vm::new(libs.0)?,
-        })
-    }
-
-    /// Configures a maximum bytecode instruction budget per top-level call (`None` disables).
-    ///
-    /// When exceeded, execution immediately terminates with [`LuaError::InstructionLimit`]
-    /// (which cannot be caught by `pcall` or `xpcall`).
-    pub fn set_instruction_limit(&mut self, limit: Option<u64>) {
-        self.vm.instruction_limit = limit;
-    }
-
-    /// Returns the number of bytecode instructions executed in the most recent top-level run.
-    pub fn instruction_count(&self) -> u64 {
-        self.vm.instruction_count
-    }
-
-    /// Configures an approximate GC heap byte ceiling (`None` disables).
-    ///
-    /// Allocations exceeding this budget fail with [`LuaError::MemoryLimit`] (uncatchable by
-    /// `pcall`/`xpcall`).
-    pub fn set_memory_limit(&mut self, limit: Option<usize>) {
-        self.vm.heap.memory_limit = limit;
-    }
-
-    /// Returns the current approximate managed heap usage in bytes.
-    pub fn memory_usage(&self) -> usize {
-        self.vm.heap.memory_bytes
-    }
-
-    /// Runs a full Mark-Sweep garbage collection cycle immediately.
-    pub fn collect_garbage(&mut self) {
-        self.vm.collect_garbage();
-    }
-
-    /// Redirects Lua's `print(...)` output to a custom host callback instead of stdout.
-    pub fn set_print_handler<F>(&mut self, handler: F)
-    where
-        F: FnMut(&str) + 'static,
-    {
-        let cb: crate::vm::PrintHandler = Rc::new(RefCell::new(handler));
-        self.vm.print_handler = Some(cb);
-    }
-
-    /// Registers an in-memory virtual Lua module accessible via `require(name)`.
-    pub fn register_module(&mut self, name: &str, source: &str) {
-        self.vm
-            .virtual_modules
-            .insert(name.to_string(), source.to_string());
-    }
-
-    /// Installs a dynamic virtual module loader callback invoked by `require(name)` when a
-    /// module is not already in `package.loaded`, `package.preload`, or [`Lua::register_module`].
-    pub fn set_module_loader<F>(&mut self, loader: F)
-    where
-        F: FnMut(&str) -> Option<String> + 'static,
-    {
-        let cb: crate::vm::ModuleLoader = Rc::new(RefCell::new(loader));
-        self.vm.custom_loader = Some(cb);
-    }
-
-    /// Compiles a Lua 5.4 source string into a callable [`FunctionRef`] chunk without executing it.
-    pub fn load(&mut self, source: &str, chunk_name: &str) -> LuaResult<FunctionRef> {
-        self.load_bytes(source.as_bytes(), chunk_name)
-    }
-
-    /// Compiles raw Lua 5.4 source bytes into a callable [`FunctionRef`] chunk.
-    pub fn load_bytes(&mut self, source: &[u8], chunk_name: &str) -> LuaResult<FunctionRef> {
-        let fid = self.vm.load_chunk(source, chunk_name, None)?;
-        Ok(FunctionRef {
-            root: RootRegistry::pin(&self.vm.heap.host_roots, GcValue::Func(fid)),
-        })
-    }
-
-    /// Compiles a Lua chunk bound to a custom `_ENV` table (ideal for isolating per-mod sandboxes).
-    pub fn load_with_env(
-        &mut self,
-        source: &str,
-        chunk_name: &str,
-        env: &TableRef,
-    ) -> LuaResult<FunctionRef> {
-        let fid = self.vm.load_chunk(
-            source.as_bytes(),
-            chunk_name,
-            Some(GcValue::Table(env.id())),
-        )?;
-        Ok(FunctionRef {
-            root: RootRegistry::pin(&self.vm.heap.host_roots, GcValue::Func(fid)),
-        })
-    }
-
-    /// Compiles and executes a Lua 5.4 chunk, discarding any returned values.
-    pub fn exec(&mut self, source: &str) -> LuaResult<()> {
-        self.exec_named(source, "=(chunk)")
-    }
-
-    /// Compiles and executes a Lua 5.4 chunk with an explicit source name for stack traces.
-    pub fn exec_named(&mut self, source: &str, chunk_name: &str) -> LuaResult<()> {
-        let fid = self.vm.load_chunk(source.as_bytes(), chunk_name, None)?;
-        let _ = self.vm.call_top_level(GcValue::Func(fid), &[])?;
+        self.pending_host_yield = Some(out);
         Ok(())
     }
 
-    /// Evaluates a Lua expression (or chunk returning a value) and returns the first result.
+    /// Returns a handle to the global environment table (`_G`).
+    pub fn globals(&self) -> Table {
+        self.root_table(self.globals)
+    }
+
+    /// Reads a global variable by name and converts it to `V`.
+    pub fn get_global<V: FromLua>(&mut self, name: &str) -> LuaResult<V> {
+        let g = self.globals();
+        g.get(self, name)
+    }
+
+    /// Sets a global variable by name to any value implementing [`IntoLua`].
+    pub fn set_global<V: IntoLua>(&mut self, name: &str, value: V) -> LuaResult<()> {
+        let g = self.globals();
+        g.set(self, name, value)
+    }
+
+    /// Compiles a Lua 5.4 source chunk (bound to `_G`) into a reusable [`Function`].
+    pub fn load(&mut self, source: &str, name: &str) -> LuaResult<Function> {
+        let fid = self.load_chunk(source.as_bytes(), name, None)?;
+        Ok(self.root_func(fid))
+    }
+
+    /// Compiles a Lua 5.4 chunk from raw bytes (supports arbitrary binary string literals).
+    pub fn load_bytes(&mut self, source: &[u8], name: &str) -> LuaResult<Function> {
+        let fid = self.load_chunk(source, name, None)?;
+        Ok(self.root_func(fid))
+    }
+
+    /// Compiles a Lua 5.4 source chunk with an isolated custom `_ENV` table (ideal for
+    /// per-mod sandboxing and hot-reloading).
+    pub fn load_with_env(&mut self, source: &str, name: &str, env: &Table) -> LuaResult<Function> {
+        let fid = self.load_chunk(source.as_bytes(), name, Some(GcValue::Table(env.id())))?;
+        Ok(self.root_func(fid))
+    }
+
+    /// Compiles and executes a Lua statement chunk.
+    pub fn exec(&mut self, source: &str) -> LuaResult<()> {
+        let func = self.load(source, "=(exec)")?;
+        let _: () = func.call(self, ())?;
+        Ok(())
+    }
+
+    /// Evaluates a Lua expression (or statement list) and converts its return value(s) into `R`.
     ///
-    /// First attempts to compile `return <expr>`; if that fails to parse as an expression, falls
-    /// back to compiling `expr_or_chunk` as a full Lua chunk.
-    pub fn eval(&mut self, expr_or_chunk: &str) -> LuaResult<Value> {
-        let wrapped = format!("return {}", expr_or_chunk);
-        let fid = match self.vm.load_chunk(wrapped.as_bytes(), "=(eval)", None) {
-            Ok(id) => id,
-            Err(_) => self
-                .vm
-                .load_chunk(expr_or_chunk.as_bytes(), "=(eval)", None)?,
+    /// First tries compiling `return <expr>`; if that fails to parse as an expression, falls
+    /// back to compiling `<expr>` as a statement chunk.
+    pub fn eval<R: FromLuaMulti>(&mut self, expr: &str) -> LuaResult<R> {
+        let wrapped = format!("return {}", expr);
+        let func = match self.load(&wrapped, "=(eval)") {
+            Ok(f) => f,
+            Err(_) => self.load(expr, "=(eval)")?,
         };
-        let rets = self.vm.call_top_level(GcValue::Func(fid), &[])?;
-        Ok(rets
-            .first()
-            .copied()
-            .map_or(Value::Nil, |v| self.vm.gc_to_value(v)))
+        func.call(self, ())
     }
 
-    /// Executes a Lua chunk and returns all returned values.
-    pub fn eval_multi(&mut self, source: &str) -> LuaResult<Vec<Value>> {
-        let fid = self.vm.load_chunk(source.as_bytes(), "=(eval)", None)?;
-        let rets = self.vm.call_top_level(GcValue::Func(fid), &[])?;
-        Ok(rets.into_iter().map(|v| self.vm.gc_to_value(v)).collect())
+    /// Creates a new empty Lua table.
+    pub fn create_table(&mut self) -> LuaResult<Table> {
+        let id = self.heap.alloc_table(0, 0)?;
+        Ok(self.root_table(id))
     }
 
-    /// Invokes a [`FunctionRef`] with `args` and returns all values returned by Lua.
-    pub fn call(&mut self, func: &FunctionRef, args: &[Value]) -> LuaResult<Vec<Value>> {
-        let mut gc_args = Vec::with_capacity(args.len());
-        for a in args {
-            gc_args.push(self.vm.value_to_gc(a)?);
-        }
-        let rets = self.vm.call_top_level(GcValue::Func(func.id()), &gc_args)?;
-        Ok(rets.into_iter().map(|v| self.vm.gc_to_value(v)).collect())
+    /// Creates a new empty Lua table with pre-allocated array and hash capacities.
+    pub fn create_table_with_capacity(
+        &mut self,
+        array_hint: usize,
+        hash_hint: usize,
+    ) -> LuaResult<Table> {
+        let id = self.heap.alloc_table(array_hint, hash_hint)?;
+        Ok(self.root_table(id))
     }
 
-    /// Returns a handle to the global environment table `_G`.
-    pub fn globals(&self) -> TableRef {
-        TableRef {
-            root: RootRegistry::pin(&self.vm.heap.host_roots, GcValue::Table(self.vm.globals)),
-        }
-    }
-
-    /// Reads a global variable by name.
-    pub fn get_global(&mut self, name: &str) -> LuaResult<Value> {
-        let key = self.vm.heap.alloc_str(name)?;
-        let val = self
-            .vm
-            .get_index(GcValue::Table(self.vm.globals), GcValue::Str(key))
-            .map_err(|ve| self.vm.attach_traceback(ve))?;
-        Ok(self.vm.gc_to_value(val))
-    }
-
-    /// Sets a global variable by name.
-    pub fn set_global(&mut self, name: &str, val: impl Into<Value>) -> LuaResult<()> {
-        let key = self.vm.heap.alloc_str(name)?;
-        let gv = self.vm.value_to_gc(&val.into())?;
-        self.vm
-            .set_index(GcValue::Table(self.vm.globals), GcValue::Str(key), gv)
-            .map_err(|ve| self.vm.attach_traceback(ve))
-    }
-
-    /// Creates a Lua-callable [`FunctionRef`] backed by a host closure.
-    pub fn create_function<F>(&mut self, f: F) -> LuaResult<FunctionRef>
+    /// Creates a new Lua table populated from an iterator of `(key, value)` pairs.
+    pub fn create_table_from<K, V, I>(&mut self, iter: I) -> LuaResult<Table>
     where
-        F: FnMut(&mut CallContext<'_>) -> LuaResult<Vec<Value>> + 'static,
+        K: IntoLua,
+        V: IntoLua,
+        I: IntoIterator<Item = (K, V)>,
     {
-        let fid = self.vm.register_host_fn(Rc::new(RefCell::new(f)))?;
-        Ok(FunctionRef {
-            root: RootRegistry::pin(&self.vm.heap.host_roots, GcValue::Func(fid)),
-        })
+        let tbl = self.create_table()?;
+        for (k, v) in iter {
+            tbl.raw_set(self, k, v)?;
+        }
+        Ok(tbl)
     }
 
-    /// Convenience helper that creates a host function and binds it to global `name`.
-    pub fn set_function<F>(&mut self, name: &str, f: F) -> LuaResult<()>
+    /// Creates a 1-based Lua sequence table populated from an iterator of values.
+    pub fn create_sequence_from<T, I>(&mut self, iter: I) -> LuaResult<Table>
     where
-        F: FnMut(&mut CallContext<'_>) -> LuaResult<Vec<Value>> + 'static,
+        T: IntoLua,
+        I: IntoIterator<Item = T>,
+    {
+        let tbl = self.create_table()?;
+        for (i, item) in iter.into_iter().enumerate() {
+            tbl.raw_set(self, (i + 1) as i64, item)?;
+        }
+        Ok(tbl)
+    }
+
+    /// Wraps a typed Fero closure as a callable Lua [`Function`].
+    ///
+    /// Arguments are automatically unpacked via `A: FromLuaMulti` and return values converted
+    /// via `R: IntoLuaMulti`.
+    pub fn create_function<A, R, F>(&mut self, mut f: F) -> LuaResult<Function>
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+        F: FnMut(&mut Lua, A) -> LuaResult<R> + 'static,
+    {
+        let cb: HostFn = Rc::new(RefCell::new(
+            move |lua: &mut Lua, args: &mut MultiValue, out: &mut MultiValue| {
+                let parsed = A::from_lua_multi(args, &mut *lua)?;
+                let res = f(&mut *lua, parsed)?;
+                res.push_into_multi(lua, out)
+            },
+        ));
+        let fid = self.register_host_fn(cb)?;
+        Ok(self.root_func(fid))
+    }
+
+    /// Registers a typed Fero closure directly as a global Lua function `name`.
+    pub fn set_function<A, R, F>(&mut self, name: &str, f: F) -> LuaResult<()>
+    where
+        A: FromLuaMulti,
+        R: IntoLuaMulti,
+        F: FnMut(&mut Lua, A) -> LuaResult<R> + 'static,
     {
         let func = self.create_function(f)?;
         self.set_global(name, func)
     }
 
-    /// Allocates a new empty Lua table.
-    pub fn create_table(&mut self) -> LuaResult<TableRef> {
-        let id = self.vm.heap.alloc_table(0, 0)?;
-        Ok(TableRef {
-            root: RootRegistry::pin(&self.vm.heap.host_roots, GcValue::Table(id)),
-        })
+    /// Creates a new suspended Lua coroutine backed by `func`.
+    pub fn create_thread(&mut self, func: &Function) -> LuaResult<Thread> {
+        let th = LuaThread::new_coroutine(func.id());
+        let tid = self.heap.alloc_thread(th)?;
+        Ok(self.root_thread(tid))
     }
 
-    /// Reads `table[key]` respecting `__index` metamethods.
-    pub fn table_get(&mut self, table: &TableRef, key: impl Into<Value>) -> LuaResult<Value> {
-        let k = self.vm.value_to_gc(&key.into())?;
-        let v = self
-            .vm
-            .get_index(GcValue::Table(table.id()), k)
-            .map_err(|ve| self.vm.attach_traceback(ve))?;
-        Ok(self.vm.gc_to_value(v))
-    }
-
-    /// Writes `table[key] = val` respecting `__newindex` metamethods.
-    pub fn table_set(
-        &mut self,
-        table: &TableRef,
-        key: impl Into<Value>,
-        val: impl Into<Value>,
-    ) -> LuaResult<()> {
-        let k = self.vm.value_to_gc(&key.into())?;
-        let v = self.vm.value_to_gc(&val.into())?;
-        self.vm
-            .set_index(GcValue::Table(table.id()), k, v)
-            .map_err(|ve| self.vm.attach_traceback(ve))
-    }
-
-    /// Reads `rawget(table, key)` bypassing metatables.
-    pub fn table_raw_get(&mut self, table: &TableRef, key: impl Into<Value>) -> LuaResult<Value> {
-        let k = self.vm.value_to_gc(&key.into())?;
-        let v = self.vm.heap.get_table(table.id()).raw_get(k);
-        Ok(self.vm.gc_to_value(v))
-    }
-
-    /// Writes `rawset(table, key, val)` bypassing metatables.
-    pub fn table_raw_set(
-        &mut self,
-        table: &TableRef,
-        key: impl Into<Value>,
-        val: impl Into<Value>,
-    ) -> LuaResult<()> {
-        let k = self.vm.value_to_gc(&key.into())?;
-        let v = self.vm.value_to_gc(&val.into())?;
-        self.vm
-            .heap
-            .get_table_mut(table.id())
-            .raw_set(k, v)
-            .map_err(|m| LuaError::runtime(m.to_string()))?;
-        self.vm.heap.update_table_memory(table.id())
-    }
-
-    /// Returns `rawlen(table)`.
-    pub fn table_len(&self, table: &TableRef) -> usize {
-        self.vm.heap.get_table(table.id()).raw_len()
-    }
-
-    /// Sets or clears the metatable of `table`.
-    pub fn table_set_metatable(&mut self, table: &TableRef, mt: Option<&TableRef>) {
-        self.vm.heap.get_table_mut(table.id()).metatable = mt.map(|m| m.id());
-    }
-
-    /// Creates a new suspended coroutine ([`ThreadRef`]) with entry function `func`.
-    pub fn create_thread(&mut self, func: &FunctionRef) -> LuaResult<ThreadRef> {
-        let tid = self
-            .vm
-            .heap
-            .alloc_thread(LuaThread::new_coroutine(func.id()))?;
-        Ok(ThreadRef {
-            root: RootRegistry::pin(&self.vm.heap.host_roots, GcValue::Thread(tid)),
-        })
-    }
-
-    /// Resumes a coroutine with `args`, returning `(ok, values)` just like `coroutine.resume`.
-    ///
-    /// Resets the per-call instruction counter before resuming.
-    pub fn resume_thread(
-        &mut self,
-        thread: &ThreadRef,
-        args: &[Value],
-    ) -> LuaResult<(bool, Vec<Value>)> {
-        self.vm.instruction_count = 0;
-        let mut gc_args = Vec::with_capacity(args.len());
-        for a in args {
-            gc_args.push(self.vm.value_to_gc(a)?);
-        }
-        let (ok, vals) = self
-            .vm
-            .resume_coroutine(thread.id(), &gc_args)
-            .map_err(|ve| self.vm.attach_traceback(ve))?;
-        let out = vals.into_iter().map(|v| self.vm.gc_to_value(v)).collect();
-        Ok((ok, out))
-    }
-
-    /// Returns the coroutine status string (`"suspended"`, `"running"`, `"normal"`, or `"dead"`).
-    pub fn thread_status(&self, thread: &ThreadRef) -> &'static str {
-        self.vm.heap.get_thread(thread.id()).status_str()
-    }
-
-    /// Allocates a host-owned [`UserDataRef`] wrapping arbitrary typed state `data`.
-    pub fn create_userdata<T: 'static>(
-        &mut self,
-        type_name: &str,
-        data: T,
-        metatable: Option<&TableRef>,
-    ) -> LuaResult<UserDataRef> {
+    /// Allocates a GC-managed [`AnyUserData`] wrapping `data`, automatically attaching the
+    /// cached metatable built by [`UserData::add_methods`].
+    pub fn create_userdata<T: UserData>(&mut self, data: T) -> LuaResult<AnyUserData> {
+        let mt_id = self.get_or_init_userdata_mt::<T>()?;
         let ud = LuaUserData {
-            type_name: type_name.to_string(),
+            type_name: T::type_name().to_string(),
             data: Rc::new(RefCell::new(data)),
-            metatable: metatable.map(|m| m.id()),
+            metatable: Some(mt_id),
             user_values: Vec::new(),
         };
-        let id = self.vm.heap.alloc_userdata(ud)?;
-        Ok(UserDataRef {
-            root: RootRegistry::pin(&self.vm.heap.host_roots, GcValue::UserData(id)),
-        })
+        let id = self.heap.alloc_userdata(ud)?;
+        Ok(self.root_userdata(id))
     }
 
-    /// Borrows the typed payload of `ud` immutably.
-    pub fn with_userdata<T: 'static, R>(
-        &self,
-        ud: &UserDataRef,
-        f: impl FnOnce(&T) -> R,
-    ) -> LuaResult<R> {
-        let slot = self.vm.heap.get_userdata(ud.id());
-        let borrowed = slot.data.borrow();
-        let Some(typed) = borrowed.downcast_ref::<T>() else {
-            return Err(LuaError::type_error("matching userdata", "userdata"));
-        };
-        Ok(f(typed))
+    /// Serializes any [`serde::Serialize`] value into a Lua [`Value`] (tables, arrays, numbers,
+    /// strings, booleans, and `nil`).
+    #[cfg(feature = "serde")]
+    pub fn to_value<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> LuaResult<Value> {
+        crate::serde_bridge::to_value(self, value)
     }
 
-    /// Borrows the typed payload of `ud` mutably.
-    pub fn with_userdata_mut<T: 'static, R>(
-        &self,
-        ud: &UserDataRef,
-        f: impl FnOnce(&mut T) -> R,
-    ) -> LuaResult<R> {
-        let slot = self.vm.heap.get_userdata(ud.id());
-        let mut borrowed = slot.data.borrow_mut();
-        let Some(typed) = borrowed.downcast_mut::<T>() else {
-            return Err(LuaError::type_error("matching userdata", "userdata"));
-        };
-        Ok(f(typed))
-    }
-
-    /// Returns the registered type name of `ud`.
-    pub fn userdata_type_name(&self, ud: &UserDataRef) -> &str {
-        &self.vm.heap.get_userdata(ud.id()).type_name
+    /// Deserializes a Lua value (or [`Table`]) into any [`serde::de::DeserializeOwned`] type.
+    #[cfg(feature = "serde")]
+    pub fn from_value<T: serde::de::DeserializeOwned, V: IntoLua>(
+        &mut self,
+        value: V,
+    ) -> LuaResult<T> {
+        let val = value.into_lua(self)?;
+        crate::serde_bridge::from_value(self, val)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_stdlib_flags() {
-        assert!(StdLib::SAFE.contains(StdLib::BASE));
-        assert!(StdLib::SAFE.contains(StdLib::MATH));
-        assert!(StdLib::SAFE.contains(StdLib::STRING));
-        assert!(!StdLib::SAFE.contains(StdLib::IO));
-        assert!(!StdLib::SAFE.contains(StdLib::OS));
-        let custom = StdLib::SAFE.union(StdLib::OS_TIME).remove(StdLib::PACKAGE);
-        assert!(custom.contains(StdLib::OS_TIME));
-        assert!(!custom.contains(StdLib::PACKAGE));
-    }
 
     #[test]
     fn test_value_helpers() {
@@ -1125,7 +1000,18 @@ mod tests {
         assert_eq!(Value::from(42).as_float(), Some(42.0));
         assert_eq!(Value::from(3.0).as_int(), Some(3));
         assert_eq!(Value::from(3.5).as_int(), None);
-        assert_eq!(Value::from("abc").as_str(), Some("abc"));
-        assert_eq!(Value::from("abc").type_name(), "string");
+        assert_eq!(Value::from("hello").as_str(), Some("hello"));
+    }
+
+    #[test]
+    fn test_stdlib_flags() {
+        assert!(StdLib::SAFE.contains(StdLib::BASE));
+        assert!(StdLib::SAFE.contains(StdLib::MATH));
+        assert!(StdLib::SAFE.contains(StdLib::STRING));
+        assert!(StdLib::SAFE.contains(StdLib::COROUTINE));
+        assert!(!StdLib::SAFE.contains(StdLib::IO));
+        assert!(!StdLib::SAFE.contains(StdLib::OS));
+        assert!(StdLib::ALL.contains(StdLib::IO));
+        assert!(StdLib::ALL.contains(StdLib::OS));
     }
 }

@@ -26,7 +26,7 @@ fn run_script(file: &str) {
     let chunk = vm
         .load_bytes(&src, file)
         .unwrap_or_else(|e| panic!("Official Lua 5.4.7 `{}` failed to compile:\n{}", file, e));
-    if let Err(e) = vm.call(&chunk, &[]) {
+    if let Err(e) = chunk.call::<(), ()>(&mut vm, ()) {
         panic!("Official Lua 5.4.7 `{}` failed:\n{}", file, e);
     }
 }
