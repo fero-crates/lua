@@ -967,14 +967,14 @@ impl Lua {
         Ok(self.root_userdata(id))
     }
 
-    /// Serializes any [`serde::Serialize`] value into a Lua [`Value`] (tables, arrays, numbers,
+    /// Serializes any `serde::Serialize` value into a Lua [`Value`] (tables, arrays, numbers,
     /// strings, booleans, and `nil`).
     #[cfg(feature = "serde")]
     pub fn to_value<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> LuaResult<Value> {
         crate::serde_bridge::to_value(self, value)
     }
 
-    /// Deserializes a Lua value (or [`Table`]) into any [`serde::de::DeserializeOwned`] type.
+    /// Deserializes a Lua value (or [`Table`]) into any `serde::de::DeserializeOwned` type.
     #[cfg(feature = "serde")]
     pub fn from_value<T: serde::de::DeserializeOwned, V: IntoLua>(
         &mut self,
