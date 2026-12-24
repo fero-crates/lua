@@ -1,0 +1,2620 @@
+//! Type-specialized SSA JIT compiler translating Lua 5.4 bytecode [`Proto`]s
+//! into native machine code via [`codegen::FunctionBuilder`] and
+//! [`codegen::jit::JitModule`].
+
+use std::collections::HashMap;
+
+use codegen::{
+    BlockId, Function, FunctionBuilder, Signature, StackSlot, Type, ValueId, VarId,
+    jit::{JitCode, JitModule},
+};
+
+use crate::{
+    bytecode::{ConstValue, MULTRET, Op, Proto},
+    jit::runtime::{
+        ARR_OFF_CAP, ARR_OFF_LEN, ARR_OFF_PTR, CTX_OFF_ARGS_PTR, CTX_OFF_DEOPT_PC,
+        CTX_OFF_INIT_DEPTH, CTX_OFF_RET_BITS, CTX_OFF_RET_COUNT, CTX_OFF_RET_TAG,
+        inspect_table_array_tag, inspect_table_field_tag, register_helpers,
+    },
+    value::{GcValue, TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NIL, TAG_STR, TAG_TABLE, Upvalue},
+    vm::Lua,
+};
+
+/// Speculated static type of a Lua VM register inside a compiled specialization.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SpecTy {
+    Unknown,
+    Nil,
+    Bool,
+    Int,
+    Float,
+    /// Table with dense unboxed `i64` array (`Ints`).
+    IntTable,
+    /// Table with dense unboxed `f64` array (`Floats`).
+    FloatTable,
+    /// Table accessed via string fields (`GetField` / `SetField`), carrying its
+    /// parameter index so `Op::Move` copies preserve field-table identity.
+    FieldTable(u8),
+    /// String constant value (interned `str_id` stored as `i64`).
+    Str,
+    /// Reference to the function itself (for direct native recursion).
+    SelfFunc,
+    /// Conflicting dynamic type at a merge point (harmless unless read while live).
+    Conflict,
+}
+
+impl SpecTy {
+    fn is_number(self) -> bool {
+        matches!(self, SpecTy::Int | SpecTy::Float)
+    }
+
+    fn is_concrete(self) -> bool {
+        !matches!(self, SpecTy::Unknown | SpecTy::Conflict)
+    }
+
+    fn to_cg_type(self) -> Type {
+        match self {
+            SpecTy::Float => Type::F64,
+            SpecTy::Bool => Type::Bool,
+            _ => Type::I64,
+        }
+    }
+
+    fn raw_tag(self) -> u64 {
+        match self {
+            SpecTy::Nil => TAG_NIL,
+            SpecTy::Bool => TAG_BOOL,
+            SpecTy::Int => TAG_INT,
+            SpecTy::Float => TAG_FLOAT,
+            SpecTy::Str => TAG_STR,
+            SpecTy::IntTable | SpecTy::FloatTable | SpecTy::FieldTable(_) => TAG_TABLE,
+            _ => TAG_NIL,
+        }
+    }
+}
+
+/// Operand types recorded at a specific bytecode PC after dataflow convergence.
+#[derive(Copy, Clone, Debug)]
+struct OpTypes {
+    dst: SpecTy,
+    src1: SpecTy,
+    src2: SpecTy,
+    src3: SpecTy,
+}
+
+impl OpTypes {
+    fn empty() -> OpTypes {
+        OpTypes {
+            dst: SpecTy::Unknown,
+            src1: SpecTy::Unknown,
+            src2: SpecTy::Unknown,
+            src3: SpecTy::Unknown,
+        }
+    }
+}
+
+/// How self-recursion was referenced so we can emit a 1-time entry guard.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SelfRefGuard {
+    /// Loaded from `_ENV[key_sid]` via `GetTabUp`.
+    Global(usize),
+    /// Loaded from closure upvalue `upval_idx` via `GetUpval`.
+    Upval(usize),
+}
+
+/// Fused `Concat(StrConst, Int)` followed immediately by `SetTable` / `GetTable`.
+#[derive(Copy, Clone, Debug)]
+struct FusedConcat {
+    /// PC of the `Concat` instruction.
+    concat_pc: usize,
+    /// PC of the consuming `SetTable` / `GetTable` instruction.
+    use_pc: usize,
+    /// Prefix string ID.
+    prefix_sid: usize,
+    /// Register holding the integer index.
+    idx_reg: usize,
+}
+
+/// A compiled specialization cached for a Lua [`Proto`].
+pub(crate) struct CompiledSpecialization {
+    pub(crate) param_types: Vec<SpecTy>,
+    pub(crate) _code: JitCode,
+    pub(crate) entry_ptr: usize,
+}
+
+/// Compiles a type-specialized native version of `proto` for closure `func_id`
+/// given live observed `args` and VM state `vm`.
+///
+/// Returns `None` if `proto` uses features outside the JIT subset (the
+/// bytecode interpreter continues executing it at full fidelity).
+pub(crate) fn compile_proto(
+    vm: &Lua,
+    func_id: usize,
+    proto: &Proto,
+    upvalues: &[usize],
+    args: &[GcValue],
+) -> Option<CompiledSpecialization> {
+    if proto.code.is_empty() || proto.max_stack > 64 {
+        return None;
+    }
+    let nparams = proto.num_params as usize;
+    if nparams > 8 {
+        return None;
+    }
+
+    // Build initial parameter specialization signature from observed call args.
+    let mut param_types: Vec<SpecTy> = Vec::with_capacity(nparams);
+    for i in 0..nparams {
+        let v = if i < args.len() {
+            args[i]
+        } else {
+            GcValue::Nil
+        };
+        let st = match v {
+            GcValue::Int(_) => SpecTy::Int,
+            GcValue::Float(_) => SpecTy::Float,
+            GcValue::Bool(_) => SpecTy::Bool,
+            GcValue::Table(tid) => {
+                if param_flows_to_field_ops(proto, i) {
+                    SpecTy::FieldTable(i as u8)
+                } else if let Some(tag) = inspect_table_array_tag(vm, tid) {
+                    if tag == TAG_FLOAT {
+                        SpecTy::FloatTable
+                    } else {
+                        SpecTy::IntTable
+                    }
+                } else {
+                    SpecTy::IntTable
+                }
+            }
+            _ => return None,
+        };
+        param_types.push(st);
+    }
+
+    let analysis = analyze_proto(vm, func_id, proto, upvalues, args, &param_types)?;
+
+    let mut jit = JitModule::new();
+    register_helpers(&mut jit);
+
+    if analysis.has_self_call {
+        let body_fn = emit_recursive_body(proto, &analysis)?;
+        let entry_fn = emit_recursive_entry(&analysis)?;
+        jit.define_function(body_fn);
+        jit.define_function(entry_fn);
+    } else {
+        let entry_fn = emit_flat_entry(proto, &analysis)?;
+        jit.define_function(entry_fn);
+    }
+
+    let code = jit.finalize().ok()?;
+    let entry_ptr = code.get_fn_ptr("lua_entry")?;
+    Some(CompiledSpecialization {
+        param_types,
+        _code: code,
+        entry_ptr,
+    })
+}
+
+/// Returns `true` if parameter register `param_reg` (or any `Op::Move` alias of it)
+/// is used as the target table of `Op::GetField` or `Op::SetField`.
+fn param_flows_to_field_ops(proto: &Proto, param_reg: usize) -> bool {
+    let max_r = (proto.max_stack as usize).max(param_reg + 1);
+    let mut is_alias = vec![false; max_r];
+    is_alias[param_reg] = true;
+    for op in proto.code.iter() {
+        match *op {
+            Op::GetField { table, .. } | Op::SetField { table, .. }
+                if (table as usize) < max_r && is_alias[table as usize] =>
+            {
+                return true;
+            }
+            Op::Move { dst, src } if (dst as usize) < max_r && (src as usize) < max_r => {
+                is_alias[dst as usize] = is_alias[src as usize];
+            }
+            Op::LoadInt { dst, .. }
+            | Op::LoadBool { dst, .. }
+            | Op::LoadConst { dst, .. }
+            | Op::NewTable { dst, .. }
+            | Op::GetTable { dst, .. }
+            | Op::GetTabUp { dst, .. }
+            | Op::GetUpval { dst, .. }
+            | Op::Add { dst, .. }
+            | Op::Sub { dst, .. }
+            | Op::Mul { dst, .. }
+            | Op::AddImm { dst, .. }
+            | Op::SubImm { dst, .. }
+            | Op::MulImm { dst, .. }
+                if (dst as usize) < max_r =>
+            {
+                is_alias[dst as usize] = false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Information collected during per-block forward dataflow analysis of `proto`.
+struct Analysis {
+    max_stack: usize,
+    nparams: usize,
+    param_types: Vec<SpecTy>,
+    op_ty: Vec<OpTypes>,
+    ret_ty: SpecTy,
+    has_self_call: bool,
+    self_guards: Vec<SelfRefGuard>,
+    /// Per-register array kind (`IntTable` or `FloatTable`, else `Unknown`) when accessed
+    /// via non-fused dense `GetTable`/`SetTable`.
+    arr_kind: Vec<SpecTy>,
+    /// For each table register `r` with `arr_kind[r] != Unknown`: whether it is mutated.
+    arr_mutated: Vec<bool>,
+    /// Field bindings `(tbl_reg, str_id, field_ty, mutated)` for `FieldTable` parameters.
+    fields: Vec<(usize, usize, SpecTy, bool)>,
+    /// Map `(tbl_reg, str_id)` -> index into `fields`.
+    field_map: HashMap<(usize, usize), usize>,
+    /// Distinct `FieldTable` parameter registers (for aliasing guard when writing).
+    field_table_regs: Vec<usize>,
+    /// Fused `Concat` instructions skipped at `concat_pc` and executed at `use_pc`.
+    fused_concats: Vec<FusedConcat>,
+    /// Map PC -> block index in `block_pcs`.
+    pc_to_blk: Vec<usize>,
+    /// Sorted list of starting PCs for each reachable basic block.
+    block_pcs: Vec<usize>,
+}
+
+fn unify(a: SpecTy, b: SpecTy) -> SpecTy {
+    if a == SpecTy::Unknown {
+        return b;
+    }
+    if b == SpecTy::Unknown || a == b {
+        return a;
+    }
+    SpecTy::Conflict
+}
+
+fn merge_into(
+    in_ty: &mut [Vec<SpecTy>],
+    in_visited: &mut [bool],
+    changed: &mut bool,
+    target_blk: usize,
+    cur: &[SpecTy],
+) {
+    if !in_visited[target_blk] {
+        in_ty[target_blk].copy_from_slice(cur);
+        in_visited[target_blk] = true;
+        *changed = true;
+        return;
+    }
+    let dst = in_ty[target_blk].as_mut_slice();
+    for r in 0..cur.len() {
+        let m = unify(dst[r], cur[r]);
+        if m != dst[r] {
+            dst[r] = m;
+            *changed = true;
+        }
+    }
+}
+
+fn read_upval_value(vm: &Lua, upvalues: &[usize], idx: usize) -> Option<GcValue> {
+    let &uv_id = upvalues.get(idx)?;
+    let slot = vm.heap.upvalues.get(uv_id)?.as_ref()?;
+    match slot.data {
+        Upvalue::Closed(v) => Some(v),
+        Upvalue::Open {
+            thread_id,
+            stack_idx,
+        } => vm.heap.get_thread(thread_id).stack.get(stack_idx).copied(),
+    }
+}
+
+fn analyze_proto(
+    vm: &Lua,
+    func_id: usize,
+    proto: &Proto,
+    upvalues: &[usize],
+    args: &[GcValue],
+    param_types: &[SpecTy],
+) -> Option<Analysis> {
+    let ncode = proto.code.len();
+    let max_stack = (proto.max_stack as usize)
+        .max(proto.num_params as usize)
+        .max(1);
+    let nparams = proto.num_params as usize;
+
+    // 1. Compute reachable PCs from `pc = 0` so dead trailing instructions (such as the
+    // compiler's fallback `Return { count: 0 }` after an explicit `return expr`) never
+    // pollute dataflow analysis or return-type unification.
+    let mut reachable: Vec<bool> = vec![false; ncode];
+    let mut worklist: Vec<usize> = vec![0];
+    reachable[0] = true;
+    while let Some(pc) = worklist.pop() {
+        let mut push = |t: usize| {
+            if t < ncode && !reachable[t] {
+                reachable[t] = true;
+                worklist.push(t);
+            }
+        };
+        match proto.code[pc] {
+            Op::Jump { target } => push(target as usize),
+            Op::JumpIfFalse { target, .. }
+            | Op::JumpIfTrue { target, .. }
+            | Op::JumpIfGeImm { target, .. }
+            | Op::JumpIfGtImm { target, .. } => {
+                push(target as usize);
+                push(pc + 1);
+            }
+            Op::ForPrep { exit_target, .. } => {
+                push(exit_target as usize);
+                push(pc + 1);
+            }
+            Op::ForLoop { body_target, .. } | Op::ForLoopStep1 { body_target, .. } => {
+                push(body_target as usize);
+                push(pc + 1);
+            }
+            Op::Return { .. } | Op::TailCall { .. } => {}
+            _ => push(pc + 1),
+        }
+    }
+
+    // 2. Partition reachable PCs into basic blocks.
+    let mut block_starts = vec![false; ncode];
+    block_starts[0] = true;
+    for pc in 0..ncode {
+        if !reachable[pc] {
+            continue;
+        }
+        match proto.code[pc] {
+            Op::Jump { target } => {
+                if (target as usize) < ncode && reachable[target as usize] {
+                    block_starts[target as usize] = true;
+                }
+                if pc + 1 < ncode && reachable[pc + 1] {
+                    block_starts[pc + 1] = true;
+                }
+            }
+            Op::JumpIfFalse { target, .. }
+            | Op::JumpIfTrue { target, .. }
+            | Op::JumpIfGeImm { target, .. }
+            | Op::JumpIfGtImm { target, .. } => {
+                if (target as usize) < ncode && reachable[target as usize] {
+                    block_starts[target as usize] = true;
+                }
+                if pc + 1 < ncode && reachable[pc + 1] {
+                    block_starts[pc + 1] = true;
+                }
+            }
+            Op::ForPrep { exit_target, .. } => {
+                if (exit_target as usize) < ncode && reachable[exit_target as usize] {
+                    block_starts[exit_target as usize] = true;
+                }
+                if pc + 1 < ncode && reachable[pc + 1] {
+                    block_starts[pc + 1] = true;
+                }
+            }
+            Op::ForLoop { body_target, .. } | Op::ForLoopStep1 { body_target, .. } => {
+                if (body_target as usize) < ncode && reachable[body_target as usize] {
+                    block_starts[body_target as usize] = true;
+                }
+                if pc + 1 < ncode && reachable[pc + 1] {
+                    block_starts[pc + 1] = true;
+                }
+            }
+            Op::Return { .. } | Op::TailCall { .. } => {
+                if pc + 1 < ncode && reachable[pc + 1] {
+                    block_starts[pc + 1] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut block_pcs: Vec<usize> = Vec::new();
+    let mut pc_to_blk: Vec<usize> = vec![usize::MAX; ncode];
+    for pc in 0..ncode {
+        if reachable[pc] && block_starts[pc] {
+            pc_to_blk[pc] = block_pcs.len();
+            block_pcs.push(pc);
+        }
+    }
+    let nblks = block_pcs.len();
+
+    // 3. Pre-scan fused `Concat(StrConst, Int)` consumed by a nearby `SetTable` / `GetTable`
+    // within the same basic block (e.g., `t["k" .. i] = i` where `val` is materialized into a
+    // temp register between `Concat` and `SetTable`).
+    let mut fused_concats: Vec<FusedConcat> = Vec::new();
+    let mut concat_skip: Vec<bool> = vec![false; ncode];
+    for pc in 0..ncode {
+        if !reachable[pc] {
+            continue;
+        }
+        if let Op::Concat { dst, lhs, rhs } = proto.code[pc] {
+            if let Some(prefix_sid) = find_const_str_in_reg(proto, pc, lhs) {
+                let mut k = pc + 1;
+                let max_k = (pc + 6).min(ncode);
+                while k < max_k && reachable[k] && !block_starts[k] {
+                    match proto.code[k] {
+                        Op::SetTable { key, .. } if key == dst => {
+                            concat_skip[pc] = true;
+                            fused_concats.push(FusedConcat {
+                                concat_pc: pc,
+                                use_pc: k,
+                                prefix_sid,
+                                idx_reg: rhs as usize,
+                            });
+                            break;
+                        }
+                        Op::GetTable { key, .. } if key == dst => {
+                            concat_skip[pc] = true;
+                            fused_concats.push(FusedConcat {
+                                concat_pc: pc,
+                                use_pc: k,
+                                prefix_sid,
+                                idx_reg: rhs as usize,
+                            });
+                            break;
+                        }
+                        Op::Move { dst: d, .. }
+                        | Op::LoadInt { dst: d, .. }
+                        | Op::LoadConst { dst: d, .. }
+                        | Op::Add { dst: d, .. }
+                        | Op::Sub { dst: d, .. }
+                        | Op::Mul { dst: d, .. }
+                        | Op::AddImm { dst: d, .. }
+                        | Op::SubImm { dst: d, .. }
+                        | Op::MulImm { dst: d, .. }
+                            if d != dst && d != rhs =>
+                        {
+                            k += 1;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. FieldTable discovery happens dynamically during dataflow so `Op::Move` copies
+    // of a `FieldTable(pidx)` parameter resolve seamlessly to parameter `pidx`.
+    let mut fields: Vec<(usize, usize, SpecTy, bool)> = Vec::new();
+    let mut field_map: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut field_table_regs: Vec<usize> = Vec::new();
+
+    // 5. Forward per-block dataflow type inference (overwrites dst cleanly on register reuse,
+    // merges only at CFG joins; dead conflicting temps are harmless!).
+    let mut in_ty: Vec<Vec<SpecTy>> = vec![vec![SpecTy::Unknown; max_stack]; nblks];
+    let mut in_visited: Vec<bool> = vec![false; nblks];
+    in_ty[0][..nparams].copy_from_slice(&param_types[..nparams]);
+    in_visited[0] = true;
+
+    let mut op_ty: Vec<OpTypes> = vec![OpTypes::empty(); ncode];
+    let mut self_guards: Vec<SelfRefGuard> = Vec::new();
+    let mut arr_kind: Vec<SpecTy> = vec![SpecTy::Unknown; max_stack];
+    let mut arr_mutated: Vec<bool> = vec![false; max_stack];
+    let mut new_tbl_kind: Vec<SpecTy> = vec![SpecTy::IntTable; ncode];
+    let mut has_self_call = false;
+    let mut ret_ty = SpecTy::Unknown;
+
+    for pass in 0..24 {
+        let mut changed = false;
+        let prev_ret = ret_ty;
+        let strict = pass == 23; // final validation if loop didn't break earlier
+
+        for bi in 0..nblks {
+            if !in_visited[bi] {
+                continue;
+            }
+            let start_pc = block_pcs[bi];
+            let end_pc = if bi + 1 < nblks {
+                block_pcs[bi + 1]
+            } else {
+                ncode
+            };
+            let mut cur = in_ty[bi].clone();
+            let mut fell_through = true;
+
+            for pc in start_pc..end_pc {
+                if !reachable[pc] {
+                    fell_through = false;
+                    break;
+                }
+                if concat_skip[pc] {
+                    continue;
+                }
+                let op = proto.code[pc];
+                let mut ot = OpTypes::empty();
+
+                match op {
+                    Op::LoadInt { dst, .. } => {
+                        cur[dst as usize] = SpecTy::Int;
+                        ot.dst = SpecTy::Int;
+                    }
+                    Op::LoadBool { dst, .. } => {
+                        cur[dst as usize] = SpecTy::Bool;
+                        ot.dst = SpecTy::Bool;
+                    }
+                    Op::LoadNil { dst, count } => {
+                        for k in 0..count as usize {
+                            cur[dst as usize + k] = SpecTy::Nil;
+                        }
+                        ot.dst = SpecTy::Nil;
+                    }
+                    Op::LoadConst { dst, idx } => {
+                        let t = match &proto.constants[idx as usize] {
+                            ConstValue::Int(_) => SpecTy::Int,
+                            ConstValue::Float(_) => SpecTy::Float,
+                            ConstValue::Bool(_) => SpecTy::Bool,
+                            ConstValue::Nil => SpecTy::Nil,
+                            ConstValue::Str(_) => {
+                                if matches!(proto.gc_consts[idx as usize], GcValue::Str(_)) {
+                                    SpecTy::Str
+                                } else {
+                                    return None;
+                                }
+                            }
+                        };
+                        cur[dst as usize] = t;
+                        ot.dst = t;
+                    }
+                    Op::Move { dst, src } => {
+                        let t = cur[src as usize];
+                        if t == SpecTy::Conflict || (strict && !t.is_concrete()) {
+                            return None;
+                        }
+                        cur[dst as usize] = t;
+                        ot.src1 = t;
+                        ot.dst = t;
+                    }
+                    Op::Add { dst, lhs, rhs }
+                    | Op::Sub { dst, lhs, rhs }
+                    | Op::Mul { dst, lhs, rhs } => {
+                        let lt = cur[lhs as usize];
+                        let rt = cur[rhs as usize];
+                        if lt == SpecTy::Conflict || rt == SpecTy::Conflict {
+                            return None;
+                        }
+                        if lt == SpecTy::Unknown || rt == SpecTy::Unknown {
+                            if strict {
+                                return None;
+                            }
+                            cur[dst as usize] = SpecTy::Unknown;
+                        } else {
+                            if !lt.is_number() || !rt.is_number() {
+                                return None;
+                            }
+                            let out = if lt == SpecTy::Float || rt == SpecTy::Float {
+                                SpecTy::Float
+                            } else {
+                                SpecTy::Int
+                            };
+                            cur[dst as usize] = out;
+                            ot.src1 = lt;
+                            ot.src2 = rt;
+                            ot.dst = out;
+                        }
+                    }
+                    Op::AddImm { dst, lhs, .. }
+                    | Op::SubImm { dst, lhs, .. }
+                    | Op::MulImm { dst, lhs, .. } => {
+                        let lt = cur[lhs as usize];
+                        if lt == SpecTy::Conflict {
+                            return None;
+                        }
+                        if lt == SpecTy::Unknown {
+                            if strict {
+                                return None;
+                            }
+                            cur[dst as usize] = SpecTy::Unknown;
+                        } else {
+                            if !lt.is_number() {
+                                return None;
+                            }
+                            cur[dst as usize] = lt;
+                            ot.src1 = lt;
+                            ot.dst = lt;
+                        }
+                    }
+                    Op::Div { dst, lhs, rhs } | Op::Pow { dst, lhs, rhs } => {
+                        let lt = cur[lhs as usize];
+                        let rt = cur[rhs as usize];
+                        if lt == SpecTy::Conflict || rt == SpecTy::Conflict {
+                            return None;
+                        }
+                        if lt == SpecTy::Unknown || rt == SpecTy::Unknown {
+                            if strict {
+                                return None;
+                            }
+                            cur[dst as usize] = SpecTy::Float;
+                        } else {
+                            if !lt.is_number() || !rt.is_number() {
+                                return None;
+                            }
+                            cur[dst as usize] = SpecTy::Float;
+                            ot.src1 = lt;
+                            ot.src2 = rt;
+                            ot.dst = SpecTy::Float;
+                        }
+                    }
+                    Op::IDiv { dst, lhs, rhs } | Op::Mod { dst, lhs, rhs } => {
+                        let lt = cur[lhs as usize];
+                        let rt = cur[rhs as usize];
+                        if lt == SpecTy::Conflict || rt == SpecTy::Conflict {
+                            return None;
+                        }
+                        if lt == SpecTy::Unknown || rt == SpecTy::Unknown {
+                            if strict {
+                                return None;
+                            }
+                            cur[dst as usize] = SpecTy::Unknown;
+                        } else {
+                            if !lt.is_number() || !rt.is_number() {
+                                return None;
+                            }
+                            let out = if lt == SpecTy::Float || rt == SpecTy::Float {
+                                SpecTy::Float
+                            } else {
+                                SpecTy::Int
+                            };
+                            cur[dst as usize] = out;
+                            ot.src1 = lt;
+                            ot.src2 = rt;
+                            ot.dst = out;
+                        }
+                    }
+                    Op::BitAnd { dst, lhs, rhs }
+                    | Op::BitOr { dst, lhs, rhs }
+                    | Op::BitXor { dst, lhs, rhs }
+                    | Op::Shl { dst, lhs, rhs }
+                    | Op::Shr { dst, lhs, rhs } => {
+                        let lt = cur[lhs as usize];
+                        let rt = cur[rhs as usize];
+                        if (lt != SpecTy::Unknown && lt != SpecTy::Int)
+                            || (rt != SpecTy::Unknown && rt != SpecTy::Int)
+                        {
+                            return None;
+                        }
+                        if strict && (lt != SpecTy::Int || rt != SpecTy::Int) {
+                            return None;
+                        }
+                        cur[dst as usize] = SpecTy::Int;
+                        ot.src1 = SpecTy::Int;
+                        ot.src2 = SpecTy::Int;
+                        ot.dst = SpecTy::Int;
+                    }
+                    Op::Neg { dst, src } => {
+                        let st = cur[src as usize];
+                        if st == SpecTy::Conflict {
+                            return None;
+                        }
+                        if st == SpecTy::Unknown {
+                            if strict {
+                                return None;
+                            }
+                            cur[dst as usize] = SpecTy::Unknown;
+                        } else {
+                            if !st.is_number() {
+                                return None;
+                            }
+                            cur[dst as usize] = st;
+                            ot.src1 = st;
+                            ot.dst = st;
+                        }
+                    }
+                    Op::BitNot { dst, src } => {
+                        let st = cur[src as usize];
+                        if st != SpecTy::Unknown && st != SpecTy::Int {
+                            return None;
+                        }
+                        if strict && st != SpecTy::Int {
+                            return None;
+                        }
+                        cur[dst as usize] = SpecTy::Int;
+                        ot.src1 = SpecTy::Int;
+                        ot.dst = SpecTy::Int;
+                    }
+                    Op::Not { dst, src } => {
+                        let st = cur[src as usize];
+                        if st == SpecTy::Conflict || st == SpecTy::SelfFunc {
+                            return None;
+                        }
+                        if strict && !st.is_concrete() {
+                            return None;
+                        }
+                        cur[dst as usize] = SpecTy::Bool;
+                        ot.src1 = st;
+                        ot.dst = SpecTy::Bool;
+                    }
+                    Op::Eq { dst, lhs, rhs }
+                    | Op::Ne { dst, lhs, rhs }
+                    | Op::Lt { dst, lhs, rhs }
+                    | Op::Le { dst, lhs, rhs } => {
+                        let lt = cur[lhs as usize];
+                        let rt = cur[rhs as usize];
+                        if lt == SpecTy::Conflict || rt == SpecTy::Conflict {
+                            return None;
+                        }
+                        if lt != SpecTy::Unknown && rt != SpecTy::Unknown {
+                            let ok = (lt.is_number() && rt.is_number())
+                                || (lt == SpecTy::Bool && rt == SpecTy::Bool);
+                            if !ok {
+                                return None;
+                            }
+                        } else if strict {
+                            return None;
+                        }
+                        cur[dst as usize] = SpecTy::Bool;
+                        ot.src1 = lt;
+                        ot.src2 = rt;
+                        ot.dst = SpecTy::Bool;
+                    }
+                    Op::Jump { target } => {
+                        let tb = pc_to_blk[target as usize];
+                        merge_into(&mut in_ty, &mut in_visited, &mut changed, tb, &cur);
+                        fell_through = false;
+                        break;
+                    }
+                    Op::JumpIfFalse { reg, target } | Op::JumpIfTrue { reg, target } => {
+                        let t = cur[reg as usize];
+                        if t == SpecTy::Conflict || t == SpecTy::SelfFunc {
+                            return None;
+                        }
+                        if t != SpecTy::Unknown
+                            && t != SpecTy::Bool
+                            && !t.is_number()
+                            && t != SpecTy::Nil
+                        {
+                            return None;
+                        }
+                        if strict && !t.is_concrete() {
+                            return None;
+                        }
+                        ot.src1 = t;
+                        op_ty[pc] = ot;
+                        let tb = pc_to_blk[target as usize];
+                        let fb_blk = pc_to_blk[pc + 1];
+                        merge_into(&mut in_ty, &mut in_visited, &mut changed, tb, &cur);
+                        merge_into(&mut in_ty, &mut in_visited, &mut changed, fb_blk, &cur);
+                        fell_through = false;
+                        break;
+                    }
+                    Op::JumpIfGeImm { lhs, target, .. } | Op::JumpIfGtImm { lhs, target, .. } => {
+                        let t = cur[lhs as usize];
+                        if t == SpecTy::Conflict {
+                            return None;
+                        }
+                        if t != SpecTy::Unknown && !t.is_number() {
+                            return None;
+                        }
+                        if strict && !t.is_number() {
+                            return None;
+                        }
+                        ot.src1 = t;
+                        op_ty[pc] = ot;
+                        let tb = pc_to_blk[target as usize];
+                        let fb_blk = pc_to_blk[pc + 1];
+                        merge_into(&mut in_ty, &mut in_visited, &mut changed, tb, &cur);
+                        merge_into(&mut in_ty, &mut in_visited, &mut changed, fb_blk, &cur);
+                        fell_through = false;
+                        break;
+                    }
+                    Op::ForPrep { base, exit_target } => {
+                        let b = base as usize;
+                        let t0 = cur[b];
+                        let t1 = cur[b + 1];
+                        let t2 = cur[b + 2];
+                        if t0 == SpecTy::Conflict
+                            || t1 == SpecTy::Conflict
+                            || t2 == SpecTy::Conflict
+                        {
+                            return None;
+                        }
+                        if t0 != SpecTy::Unknown && t1 != SpecTy::Unknown && t2 != SpecTy::Unknown {
+                            if !t0.is_number() || !t1.is_number() || !t2.is_number() {
+                                return None;
+                            }
+                            let lt = if t0 == SpecTy::Float
+                                || t1 == SpecTy::Float
+                                || t2 == SpecTy::Float
+                            {
+                                SpecTy::Float
+                            } else {
+                                SpecTy::Int
+                            };
+                            cur[b] = lt;
+                            cur[b + 1] = lt;
+                            cur[b + 2] = lt;
+                            cur[b + 3] = lt;
+                            ot.dst = lt;
+                            ot.src1 = t0;
+                            ot.src2 = t1;
+                            ot.src3 = t2;
+                        } else if strict {
+                            return None;
+                        }
+                        op_ty[pc] = ot;
+                        let eb = pc_to_blk[exit_target as usize];
+                        let bb = pc_to_blk[pc + 1];
+                        merge_into(&mut in_ty, &mut in_visited, &mut changed, eb, &cur);
+                        merge_into(&mut in_ty, &mut in_visited, &mut changed, bb, &cur);
+                        fell_through = false;
+                        break;
+                    }
+                    Op::ForLoop { base, body_target } | Op::ForLoopStep1 { base, body_target } => {
+                        let b = base as usize;
+                        let lt = cur[b];
+                        if lt == SpecTy::Conflict {
+                            return None;
+                        }
+                        if lt != SpecTy::Unknown && !lt.is_number() {
+                            return None;
+                        }
+                        if strict && !lt.is_number() {
+                            return None;
+                        }
+                        ot.dst = lt;
+                        op_ty[pc] = ot;
+                        let bb = pc_to_blk[body_target as usize];
+                        let eb = pc_to_blk[pc + 1];
+                        merge_into(&mut in_ty, &mut in_visited, &mut changed, bb, &cur);
+                        merge_into(&mut in_ty, &mut in_visited, &mut changed, eb, &cur);
+                        fell_through = false;
+                        break;
+                    }
+                    Op::NewTable { dst, .. } => {
+                        let tk = new_tbl_kind[pc];
+                        cur[dst as usize] = tk;
+                        ot.dst = tk;
+                    }
+                    Op::SetTable { table, key, val } => {
+                        let tr = table as usize;
+                        let is_fused = fused_concats.iter().any(|fc| fc.use_pc == pc);
+                        if is_fused {
+                            if tr < nparams {
+                                return None;
+                            }
+                            let vt = cur[val as usize];
+                            if vt != SpecTy::Unknown && vt != SpecTy::Int {
+                                return None;
+                            }
+                            if strict && vt != SpecTy::Int {
+                                return None;
+                            }
+                            ot.src1 = cur[tr];
+                            ot.src2 = SpecTy::Int;
+                        } else {
+                            // Pure-deopt safety: reject in-place array mutation on parameter
+                            // tables.
+                            if tr < nparams {
+                                return None;
+                            }
+                            let kt = cur[key as usize];
+                            let vt = cur[val as usize];
+                            if kt != SpecTy::Unknown && kt != SpecTy::Int {
+                                return None;
+                            }
+                            if strict && (kt != SpecTy::Int || !vt.is_number()) {
+                                return None;
+                            }
+                            if vt == SpecTy::Int || vt == SpecTy::Float {
+                                let want_tbl = if vt == SpecTy::Float {
+                                    SpecTy::FloatTable
+                                } else {
+                                    SpecTy::IntTable
+                                };
+                                if arr_kind[tr] == SpecTy::Unknown {
+                                    arr_kind[tr] = want_tbl;
+                                    changed = true;
+                                } else if arr_kind[tr] != want_tbl {
+                                    return None;
+                                }
+                                arr_mutated[tr] = true;
+                                if cur[tr] != want_tbl {
+                                    // Update local NewTable specialization kind if it was inferred
+                                    // FloatTable.
+                                    for npc in 0..ncode {
+                                        if let Op::NewTable { dst, .. } = proto.code[npc] {
+                                            if dst == table && new_tbl_kind[npc] != want_tbl {
+                                                new_tbl_kind[npc] = want_tbl;
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                    cur[tr] = want_tbl;
+                                }
+                                ot.src1 = want_tbl;
+                                ot.src2 = vt;
+                            } else if vt != SpecTy::Unknown {
+                                return None;
+                            }
+                        }
+                    }
+                    Op::GetTable { dst, table, key } => {
+                        let tr = table as usize;
+                        let is_fused = fused_concats.iter().any(|fc| fc.use_pc == pc);
+                        if is_fused {
+                            cur[dst as usize] = SpecTy::Int;
+                            ot.dst = SpecTy::Int;
+                        } else {
+                            let kt = cur[key as usize];
+                            if kt != SpecTy::Unknown && kt != SpecTy::Int {
+                                return None;
+                            }
+                            if strict && kt != SpecTy::Int {
+                                return None;
+                            }
+                            let tt = cur[tr];
+                            match tt {
+                                SpecTy::IntTable => {
+                                    if arr_kind[tr] == SpecTy::Unknown {
+                                        arr_kind[tr] = SpecTy::IntTable;
+                                        changed = true;
+                                    } else if arr_kind[tr] != SpecTy::IntTable {
+                                        return None;
+                                    }
+                                    cur[dst as usize] = SpecTy::Int;
+                                    ot.src1 = SpecTy::IntTable;
+                                    ot.dst = SpecTy::Int;
+                                }
+                                SpecTy::FloatTable => {
+                                    if arr_kind[tr] == SpecTy::Unknown {
+                                        arr_kind[tr] = SpecTy::FloatTable;
+                                        changed = true;
+                                    } else if arr_kind[tr] != SpecTy::FloatTable {
+                                        return None;
+                                    }
+                                    cur[dst as usize] = SpecTy::Float;
+                                    ot.src1 = SpecTy::FloatTable;
+                                    ot.dst = SpecTy::Float;
+                                }
+                                SpecTy::Unknown => {
+                                    if strict {
+                                        return None;
+                                    }
+                                    cur[dst as usize] = SpecTy::Unknown;
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                    Op::GetField {
+                        dst,
+                        table,
+                        key_const,
+                    } => {
+                        let SpecTy::FieldTable(pidx) = cur[table as usize] else {
+                            if cur[table as usize] == SpecTy::Unknown && !strict {
+                                cur[dst as usize] = SpecTy::Unknown;
+                                op_ty[pc] = ot;
+                                continue;
+                            }
+                            return None;
+                        };
+                        let pr = pidx as usize;
+                        if !field_table_regs.contains(&pr) {
+                            field_table_regs.push(pr);
+                        }
+                        let GcValue::Str(sid) = proto.gc_consts[key_const as usize] else {
+                            return None;
+                        };
+                        let fty = if let Some(&fi) = field_map.get(&(pr, sid)) {
+                            fields[fi].2
+                        } else {
+                            let GcValue::Table(tid) = args[pr] else {
+                                return None;
+                            };
+                            let tag = inspect_table_field_tag(vm, tid, sid)?;
+                            let fty = if tag == TAG_FLOAT {
+                                SpecTy::Float
+                            } else {
+                                SpecTy::Int
+                            };
+                            let idx = fields.len();
+                            fields.push((pr, sid, fty, false));
+                            field_map.insert((pr, sid), idx);
+                            fty
+                        };
+                        cur[dst as usize] = fty;
+                        ot.dst = fty;
+                        ot.src2 = SpecTy::FieldTable(pidx);
+                    }
+                    Op::SetField {
+                        table,
+                        key_const,
+                        val,
+                    } => {
+                        let SpecTy::FieldTable(pidx) = cur[table as usize] else {
+                            if cur[table as usize] == SpecTy::Unknown && !strict {
+                                op_ty[pc] = ot;
+                                continue;
+                            }
+                            return None;
+                        };
+                        let pr = pidx as usize;
+                        if !field_table_regs.contains(&pr) {
+                            field_table_regs.push(pr);
+                        }
+                        let GcValue::Str(sid) = proto.gc_consts[key_const as usize] else {
+                            return None;
+                        };
+                        let fty = if let Some(&fi) = field_map.get(&(pr, sid)) {
+                            fields[fi].3 = true;
+                            fields[fi].2
+                        } else {
+                            let GcValue::Table(tid) = args[pr] else {
+                                return None;
+                            };
+                            let tag = inspect_table_field_tag(vm, tid, sid)?;
+                            let fty = if tag == TAG_FLOAT {
+                                SpecTy::Float
+                            } else {
+                                SpecTy::Int
+                            };
+                            let idx = fields.len();
+                            fields.push((pr, sid, fty, true));
+                            field_map.insert((pr, sid), idx);
+                            fty
+                        };
+                        let vt = cur[val as usize];
+                        if vt != SpecTy::Unknown && vt != fty {
+                            return None;
+                        }
+                        if strict && vt != fty {
+                            return None;
+                        }
+                        ot.src1 = fty;
+                        ot.src2 = SpecTy::FieldTable(pidx);
+                    }
+                    Op::GetTabUp {
+                        dst,
+                        upval,
+                        key_const,
+                    } => {
+                        let env_val = read_upval_value(vm, upvalues, upval as usize)?;
+                        let GcValue::Table(env_tid) = env_val else {
+                            return None;
+                        };
+                        let GcValue::Str(sid) = proto.gc_consts[key_const as usize] else {
+                            return None;
+                        };
+                        if upval != 0 {
+                            return None;
+                        }
+                        let tbl = vm.heap.get_table(env_tid);
+                        if tbl.metatable.is_some() {
+                            return None;
+                        }
+                        match tbl.raw_get_str(sid) {
+                            GcValue::Func(fid) if fid == func_id => {
+                                let guard = SelfRefGuard::Global(sid);
+                                if !self_guards.contains(&guard) {
+                                    self_guards.push(guard);
+                                }
+                                cur[dst as usize] = SpecTy::SelfFunc;
+                                ot.dst = SpecTy::SelfFunc;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    Op::GetUpval { dst, idx } => {
+                        let uv_val = read_upval_value(vm, upvalues, idx as usize)?;
+                        match uv_val {
+                            GcValue::Func(fid) if fid == func_id => {
+                                let guard = SelfRefGuard::Upval(idx as usize);
+                                if !self_guards.contains(&guard) {
+                                    self_guards.push(guard);
+                                }
+                                cur[dst as usize] = SpecTy::SelfFunc;
+                                ot.dst = SpecTy::SelfFunc;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    Op::Call { func, nargs, nrets } => {
+                        if nargs == MULTRET || nrets == MULTRET || nrets > 1 {
+                            return None;
+                        }
+                        if cur[func as usize] != SpecTy::SelfFunc {
+                            return None;
+                        }
+                        if nargs as usize != nparams {
+                            return None;
+                        }
+                        for k in 0..nparams {
+                            let at = cur[func as usize + 1 + k];
+                            if at != SpecTy::Unknown && at != param_types[k] {
+                                return None;
+                            }
+                            if strict && at != param_types[k] {
+                                return None;
+                            }
+                        }
+                        has_self_call = true;
+                        if nrets == 1 {
+                            cur[func as usize] = ret_ty;
+                            ot.dst = ret_ty;
+                        } else {
+                            cur[func as usize] = SpecTy::Nil;
+                        }
+                    }
+                    Op::TailCall { func, nargs } => {
+                        if nargs == MULTRET || cur[func as usize] != SpecTy::SelfFunc {
+                            return None;
+                        }
+                        if nargs as usize != nparams {
+                            return None;
+                        }
+                        for k in 0..nparams {
+                            let at = cur[func as usize + 1 + k];
+                            if at != SpecTy::Unknown && at != param_types[k] {
+                                return None;
+                            }
+                            if strict && at != param_types[k] {
+                                return None;
+                            }
+                        }
+                        has_self_call = true;
+                        op_ty[pc] = ot;
+                        fell_through = false;
+                        break;
+                    }
+                    Op::Return { start, count } => {
+                        if count == MULTRET || count > 1 {
+                            return None;
+                        }
+                        let rt = if count == 0 {
+                            SpecTy::Nil
+                        } else {
+                            cur[start as usize]
+                        };
+                        if rt == SpecTy::Conflict || rt == SpecTy::SelfFunc {
+                            return None;
+                        }
+                        if strict && !rt.is_concrete() {
+                            return None;
+                        }
+                        if rt != SpecTy::Unknown {
+                            let next = unify(ret_ty, rt);
+                            if next == SpecTy::Conflict {
+                                return None;
+                            }
+                            ret_ty = next;
+                        }
+                        ot.src1 = rt;
+                        op_ty[pc] = ot;
+                        fell_through = false;
+                        break;
+                    }
+                    _ => return None,
+                }
+
+                op_ty[pc] = ot;
+            }
+
+            if fell_through && bi + 1 < nblks {
+                merge_into(&mut in_ty, &mut in_visited, &mut changed, bi + 1, &cur);
+            }
+        }
+
+        if !changed && ret_ty == prev_ret && pass >= 1 {
+            break;
+        }
+    }
+
+    if ret_ty == SpecTy::Unknown {
+        ret_ty = SpecTy::Nil;
+    }
+    if has_self_call {
+        for &pt in param_types.iter() {
+            if !pt.is_number() && pt != SpecTy::Bool {
+                return None;
+            }
+        }
+        if !ret_ty.is_number() && ret_ty != SpecTy::Bool && ret_ty != SpecTy::Nil {
+            return None;
+        }
+    }
+
+    // Verify every reachable non-skipped instruction resolved cleanly (no Unknown/Conflict).
+    for bi in 0..nblks {
+        if !in_visited[bi] {
+            return None;
+        }
+        let start_pc = block_pcs[bi];
+        let end_pc = if bi + 1 < nblks {
+            block_pcs[bi + 1]
+        } else {
+            ncode
+        };
+        for pc in start_pc..end_pc {
+            if !reachable[pc] || concat_skip[pc] {
+                continue;
+            }
+            let ot = op_ty[pc];
+            let bad = match proto.code[pc] {
+                Op::Add { .. }
+                | Op::Sub { .. }
+                | Op::Mul { .. }
+                | Op::Div { .. }
+                | Op::Pow { .. }
+                | Op::IDiv { .. }
+                | Op::Mod { .. }
+                | Op::Eq { .. }
+                | Op::Ne { .. }
+                | Op::Lt { .. }
+                | Op::Le { .. } => !ot.src1.is_concrete() || !ot.src2.is_concrete(),
+                Op::AddImm { .. }
+                | Op::SubImm { .. }
+                | Op::MulImm { .. }
+                | Op::Neg { .. }
+                | Op::Move { .. }
+                | Op::Not { .. }
+                | Op::JumpIfFalse { .. }
+                | Op::JumpIfTrue { .. }
+                | Op::JumpIfGeImm { .. }
+                | Op::JumpIfGtImm { .. } => !ot.src1.is_concrete(),
+                Op::ForPrep { .. } => {
+                    !ot.dst.is_number()
+                        || !ot.src1.is_number()
+                        || !ot.src2.is_number()
+                        || !ot.src3.is_number()
+                }
+                Op::ForLoop { .. } | Op::ForLoopStep1 { .. } => !ot.dst.is_number(),
+                Op::Return { count, .. } if count == 1 => !ot.src1.is_concrete(),
+                Op::Call { nrets, .. } if nrets == 1 => !ot.dst.is_concrete(),
+                Op::GetTable { .. } => !ot.dst.is_concrete(),
+                _ => false,
+            };
+            if bad {
+                return None;
+            }
+        }
+    }
+
+    Some(Analysis {
+        max_stack,
+        nparams,
+        param_types: param_types.to_vec(),
+        op_ty,
+        ret_ty,
+        has_self_call,
+        self_guards,
+        arr_kind,
+        arr_mutated,
+        fields,
+        field_map,
+        field_table_regs,
+        fused_concats,
+        pc_to_blk,
+        block_pcs,
+    })
+}
+
+fn find_const_str_in_reg(proto: &Proto, before_pc: usize, reg: u16) -> Option<usize> {
+    let mut pc = before_pc;
+    while pc > 0 {
+        pc -= 1;
+        match proto.code[pc] {
+            Op::LoadConst { dst, idx } if dst == reg => {
+                if let GcValue::Str(sid) = proto.gc_consts[idx as usize] {
+                    return Some(sid);
+                }
+                return None;
+            }
+            Op::Move { dst, .. }
+            | Op::LoadInt { dst, .. }
+            | Op::LoadBool { dst, .. }
+            | Op::GetTable { dst, .. }
+            | Op::GetField { dst, .. }
+            | Op::Concat { dst, .. }
+                if dst == reg =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// --- SSA IR Emission ---------------------------------------------------------
+
+/// Per-register typed SSA variable bank so reusing the same Lua register for
+/// different types (`Int`, `Float`, `Bool`) across statements never conflicts.
+struct RegVars {
+    i64_vars: Vec<VarId>,
+    f64_vars: Vec<VarId>,
+    bool_vars: Vec<VarId>,
+}
+
+impl RegVars {
+    fn new(fb: &mut FunctionBuilder, max_stack: usize) -> RegVars {
+        let zero = fb.iconst(Type::I64, 0);
+        let fzero = fb.f64const(0.0);
+        let bfalse = fb.bconst(false);
+        let mut i64_vars = Vec::with_capacity(max_stack);
+        let mut f64_vars = Vec::with_capacity(max_stack);
+        let mut bool_vars = Vec::with_capacity(max_stack);
+        for _ in 0..max_stack {
+            let vi = fb.declare_var(Type::I64);
+            fb.def_var(vi, zero);
+            i64_vars.push(vi);
+            let vf = fb.declare_var(Type::F64);
+            fb.def_var(vf, fzero);
+            f64_vars.push(vf);
+            let vb = fb.declare_var(Type::Bool);
+            fb.def_var(vb, bfalse);
+            bool_vars.push(vb);
+        }
+        RegVars {
+            i64_vars,
+            f64_vars,
+            bool_vars,
+        }
+    }
+
+    fn var(&self, r: usize, ty: SpecTy) -> VarId {
+        match ty {
+            SpecTy::Float => self.f64_vars[r],
+            SpecTy::Bool => self.bool_vars[r],
+            _ => self.i64_vars[r],
+        }
+    }
+
+    fn def(&self, fb: &mut FunctionBuilder, r: usize, ty: SpecTy, val: ValueId) {
+        fb.def_var(self.var(r, ty), val);
+    }
+
+    fn get(&self, fb: &mut FunctionBuilder, r: usize, ty: SpecTy) -> ValueId {
+        fb.use_var(self.var(r, ty))
+    }
+}
+
+struct ArrVars {
+    slot: StackSlot,
+    is_float: bool,
+    mutated: bool,
+    var_ptr: VarId,
+    var_len: VarId,
+    var_cap: VarId,
+}
+
+struct FieldSlot {
+    ptr: ValueId,
+    var: VarId,
+    mutated: bool,
+}
+
+/// Emits the C-ABI entry wrapper for a recursive function (`lua_entry(ctx) -> i64`).
+fn emit_recursive_entry(an: &Analysis) -> Option<Function> {
+    let mut fb = Function::builder("lua_entry", Signature::new(vec![Type::Ptr], Type::I64));
+    let ctx = fb.param(0);
+    let args_ptr = fb.load(Type::Ptr, ctx, CTX_OFF_ARGS_PTR);
+
+    let deopt_blk = fb.create_block();
+
+    // 1. Emit 1-time self-recursion global/upval guards.
+    let chk_sig = Signature::new(vec![Type::Ptr, Type::I64], Type::I64);
+    let zero = fb.iconst(Type::I64, 0);
+    for guard in an.self_guards.iter() {
+        let ok = match *guard {
+            SelfRefGuard::Global(sid) => {
+                let s = fb.iconst(Type::I64, sid as i64);
+                fb.call_extern("jit_check_global_func", &chk_sig, &[ctx, s])
+                    .unwrap()
+            }
+            SelfRefGuard::Upval(u) => {
+                let ui = fb.iconst(Type::I64, u as i64);
+                fb.call_extern("jit_check_upval_func", &chk_sig, &[ctx, ui])
+                    .unwrap()
+            }
+        };
+        let is_ok = fb.icmp_ne(ok, zero);
+        let next = fb.create_block();
+        fb.br_if(is_ok, next, deopt_blk);
+        fb.switch_to_block(next);
+    }
+
+    // 2. Unbox parameters with tag checks.
+    let init_depth = fb.load(Type::I64, ctx, CTX_OFF_INIT_DEPTH);
+    let mut body_args: Vec<ValueId> = Vec::with_capacity(2 + an.nparams);
+    body_args.push(ctx);
+    body_args.push(init_depth);
+    for i in 0..an.nparams {
+        let pt = an.param_types[i];
+        let off = (i as i64) * 16;
+        let tag = fb.load(Type::I64, args_ptr, off);
+        let want = fb.iconst(Type::I64, pt.raw_tag() as i64);
+        let ok = fb.icmp_eq(tag, want);
+        let next = fb.create_block();
+        fb.br_if(ok, next, deopt_blk);
+        fb.switch_to_block(next);
+
+        let val = if pt == SpecTy::Float {
+            fb.load(Type::F64, args_ptr, off + 8)
+        } else if pt == SpecTy::Bool {
+            let bits = fb.load(Type::I64, args_ptr, off + 8);
+            fb.icmp_ne(bits, zero)
+        } else {
+            fb.load(Type::I64, args_ptr, off + 8)
+        };
+        body_args.push(val);
+    }
+
+    // 3. Call fast internal recursive body via `.r` register calling convention!
+    let ret_cg = if an.ret_ty == SpecTy::Nil {
+        Type::I64
+    } else {
+        an.ret_ty.to_cg_type()
+    };
+    let res = fb.call("lua_body", body_args.as_slice(), ret_cg).unwrap();
+
+    // Check if body set `ctx.deopt_pc >= 0` (e.g. stack overflow depth >= 200).
+    let dpc = fb.load(Type::I64, ctx, CTX_OFF_DEOPT_PC);
+    let did_deopt = fb.icmp_sge(dpc, zero);
+    let ok_blk = fb.create_block();
+    fb.br_if(did_deopt, deopt_blk, ok_blk);
+
+    fb.switch_to_block(ok_blk);
+    if an.ret_ty == SpecTy::Nil {
+        fb.store(zero, ctx, CTX_OFF_RET_COUNT);
+    } else {
+        let one = fb.iconst(Type::I64, 1);
+        fb.store(one, ctx, CTX_OFF_RET_COUNT);
+        let rtag = fb.iconst(Type::I64, an.ret_ty.raw_tag() as i64);
+        fb.store(rtag, ctx, CTX_OFF_RET_TAG);
+        if an.ret_ty == SpecTy::Float {
+            fb.store(res, ctx, CTX_OFF_RET_BITS);
+        } else if an.ret_ty == SpecTy::Bool {
+            let b64 = fb.zext(res, Type::I64);
+            fb.store(b64, ctx, CTX_OFF_RET_BITS);
+        } else {
+            fb.store(res, ctx, CTX_OFF_RET_BITS);
+        }
+    }
+    fb.ret(zero);
+
+    fb.switch_to_block(deopt_blk);
+    fb.store(zero, ctx, CTX_OFF_DEOPT_PC);
+    let one = fb.iconst(Type::I64, 1);
+    fb.ret(one);
+
+    Some(fb.build())
+}
+
+/// Emits the fast internal recursive body (`lua_body(ctx, depth, p0, ...) -> ret_ty`).
+fn emit_recursive_body(proto: &Proto, an: &Analysis) -> Option<Function> {
+    let mut params: Vec<Type> = Vec::with_capacity(2 + an.nparams);
+    params.push(Type::Ptr); // ctx
+    params.push(Type::I64); // depth
+    for i in 0..an.nparams {
+        params.push(an.param_types[i].to_cg_type());
+    }
+    let ret_cg = if an.ret_ty == SpecTy::Nil {
+        Type::I64
+    } else {
+        an.ret_ty.to_cg_type()
+    };
+    let mut fb = Function::builder("lua_body", Signature::new(params, ret_cg));
+    let ctx = fb.param(0);
+    let depth = fb.param(1);
+
+    // Recursion depth guard (`depth >= 200` -> set `deopt_pc = 0` and unwind).
+    let max_d = fb.iconst(Type::I64, 200);
+    let too_deep = fb.icmp_sge(depth, max_d);
+    let ovf_blk = fb.create_block();
+    let unwind_blk = fb.create_block();
+    let start_blk = fb.create_block();
+    fb.br_if(too_deep, ovf_blk, start_blk);
+
+    let zero = fb.iconst(Type::I64, 0);
+    let dummy = if ret_cg == Type::F64 {
+        fb.f64const(0.0)
+    } else if ret_cg == Type::Bool {
+        fb.bconst(false)
+    } else {
+        zero
+    };
+
+    fb.switch_to_block(ovf_blk);
+    fb.store(zero, ctx, CTX_OFF_DEOPT_PC);
+    fb.ret(dummy);
+
+    // Fast unwind path when a callee already set `ctx.deopt_pc >= 0` (prevents
+    // exponential work in double-recursive functions like `bad(n+1) + bad(n+1)`).
+    fb.switch_to_block(unwind_blk);
+    fb.ret(dummy);
+
+    fb.switch_to_block(start_blk);
+    let regs = RegVars::new(&mut fb, an.max_stack);
+    for i in 0..an.nparams {
+        let p = fb.param(2 + i);
+        regs.def(&mut fb, i, an.param_types[i], p);
+    }
+
+    let mut arr_vars: Vec<Option<ArrVars>> = Vec::with_capacity(an.max_stack);
+    for _ in 0..an.max_stack {
+        arr_vars.push(None);
+    }
+    let field_slots: Vec<FieldSlot> = Vec::new();
+    let deopt_blk = ovf_blk;
+
+    emit_bytecode_blocks(
+        &mut fb,
+        &EmitEnv {
+            proto,
+            an,
+            ctx,
+            rec_depth: Some(depth),
+            regs: &regs,
+            arr_vars: &arr_vars,
+            field_slots: &field_slots,
+            deopt_blk,
+            unwind_blk: Some(unwind_blk),
+            is_rec_body: true,
+        },
+    )?;
+
+    Some(fb.build())
+}
+
+/// Emits a single flat C-ABI entry function (`lua_entry(ctx) -> i64`) for
+/// non-recursive functions (loops, math, array processing, table fields).
+fn emit_flat_entry(proto: &Proto, an: &Analysis) -> Option<Function> {
+    let mut fb = Function::builder("lua_entry", Signature::new(vec![Type::Ptr], Type::I64));
+    let ctx = fb.param(0);
+    let args_ptr = fb.load(Type::Ptr, ctx, CTX_OFF_ARGS_PTR);
+    let zero = fb.iconst(Type::I64, 0);
+
+    let deopt_blk = fb.create_block();
+    let regs = RegVars::new(&mut fb, an.max_stack);
+
+    // Allocate ArrVars for every register accessed as a dense IntTable/FloatTable.
+    let mut arr_vars: Vec<Option<ArrVars>> = Vec::with_capacity(an.max_stack);
+    for r in 0..an.max_stack {
+        let ak = an.arr_kind[r];
+        if ak == SpecTy::IntTable || ak == SpecTy::FloatTable {
+            let slot = fb.create_stack_slot(32, 8);
+            let var_ptr = fb.declare_var(Type::Ptr);
+            let var_len = fb.declare_var(Type::I64);
+            let var_cap = fb.declare_var(Type::I64);
+            let null_p = fb.iconst(Type::Ptr, 0);
+            fb.def_var(var_ptr, null_p);
+            fb.def_var(var_len, zero);
+            fb.def_var(var_cap, zero);
+            arr_vars.push(Some(ArrVars {
+                slot,
+                is_float: ak == SpecTy::FloatTable,
+                mutated: an.arr_mutated[r],
+                var_ptr,
+                var_len,
+                var_cap,
+            }));
+        } else {
+            arr_vars.push(None);
+        }
+    }
+
+    // Unbox parameters with tag guards + bind parameter tables!
+    let bind_sig = Signature::new(vec![Type::Ptr, Type::I64, Type::Ptr], Type::I64);
+    for i in 0..an.nparams {
+        let pt = an.param_types[i];
+        let off = (i as i64) * 16;
+        let tag = fb.load(Type::I64, args_ptr, off);
+        let want = fb.iconst(Type::I64, pt.raw_tag() as i64);
+        let ok = fb.icmp_eq(tag, want);
+        let next = fb.create_block();
+        fb.br_if(ok, next, deopt_blk);
+        fb.switch_to_block(next);
+
+        if pt == SpecTy::Float {
+            let v = fb.load(Type::F64, args_ptr, off + 8);
+            regs.def(&mut fb, i, pt, v);
+        } else if pt == SpecTy::Bool {
+            let bits = fb.load(Type::I64, args_ptr, off + 8);
+            let b = fb.icmp_ne(bits, zero);
+            regs.def(&mut fb, i, pt, b);
+        } else {
+            let v = fb.load(Type::I64, args_ptr, off + 8);
+            regs.def(&mut fb, i, pt, v);
+            if let Some(ref av) = arr_vars[i] {
+                let saddr = fb.stack_addr(av.slot);
+                let helper = if av.is_float {
+                    "jit_arr_bind_f64"
+                } else {
+                    "jit_arr_bind_i64"
+                };
+                let bok = fb.call_extern(helper, &bind_sig, &[ctx, v, saddr]).unwrap();
+                let is_ok = fb.icmp_ne(bok, zero);
+                let bnext = fb.create_block();
+                fb.br_if(is_ok, bnext, deopt_blk);
+                fb.switch_to_block(bnext);
+
+                let p = fb.load(Type::Ptr, saddr, ARR_OFF_PTR);
+                let l = fb.load(Type::I64, saddr, ARR_OFF_LEN);
+                let c = fb.load(Type::I64, saddr, ARR_OFF_CAP);
+                fb.def_var(av.var_ptr, p);
+                fb.def_var(av.var_len, l);
+                fb.def_var(av.var_cap, c);
+            }
+        }
+    }
+
+    // If multiple `FieldTable` parameters exist and any field is written, guard no aliasing.
+    let any_field_write = an.fields.iter().any(|f| f.3);
+    if any_field_write && an.field_table_regs.len() > 1 {
+        for a in 0..an.field_table_regs.len() {
+            for b in (a + 1)..an.field_table_regs.len() {
+                let ta = regs.get(&mut fb, an.field_table_regs[a], SpecTy::FieldTable(0));
+                let tb = regs.get(&mut fb, an.field_table_regs[b], SpecTy::FieldTable(0));
+                let distinct = fb.icmp_ne(ta, tb);
+                let next = fb.create_block();
+                fb.br_if(distinct, next, deopt_blk);
+                fb.switch_to_block(next);
+            }
+        }
+    }
+
+    // Bind `FieldTable` fields ONCE at function entry and promote into SSA registers!
+    let fbind_sig = Signature::new(vec![Type::Ptr, Type::I64, Type::I64, Type::I64], Type::Ptr);
+    let mut field_slots: Vec<FieldSlot> = Vec::with_capacity(an.fields.len());
+    let null_ptr = fb.iconst(Type::Ptr, 0);
+    for &(tr, sid, fty, mutated) in an.fields.iter() {
+        let tbl_id = regs.get(&mut fb, tr, SpecTy::FieldTable(0));
+        let sid_v = fb.iconst(Type::I64, sid as i64);
+        let tag_v = fb.iconst(Type::I64, fty.raw_tag() as i64);
+        let fptr = fb
+            .call_extern("jit_field_bind", &fbind_sig, &[ctx, tbl_id, sid_v, tag_v])
+            .unwrap();
+        let ok = fb.icmp_ne(fptr, null_ptr);
+        let next = fb.create_block();
+        fb.br_if(ok, next, deopt_blk);
+        fb.switch_to_block(next);
+
+        let cg_ty = fty.to_cg_type();
+        let var = fb.declare_var(cg_ty);
+        let init_val = fb.load(cg_ty, fptr, 0);
+        fb.def_var(var, init_val);
+        field_slots.push(FieldSlot {
+            ptr: fptr,
+            var,
+            mutated,
+        });
+    }
+
+    emit_bytecode_blocks(
+        &mut fb,
+        &EmitEnv {
+            proto,
+            an,
+            ctx,
+            rec_depth: None,
+            regs: &regs,
+            arr_vars: &arr_vars,
+            field_slots: &field_slots,
+            deopt_blk,
+            unwind_blk: None,
+            is_rec_body: false,
+        },
+    )?;
+
+    // Shared deopt block: sync local arrays (parameter fields are untouched -> pure deopt!).
+    fb.switch_to_block(deopt_blk);
+    emit_sync_all_arrays(&mut fb, ctx, &arr_vars);
+    fb.store(zero, ctx, CTX_OFF_DEOPT_PC);
+    let one = fb.iconst(Type::I64, 1);
+    fb.ret(one);
+
+    Some(fb.build())
+}
+
+fn emit_flush_fields(fb: &mut FunctionBuilder, field_slots: &[FieldSlot]) {
+    for fs in field_slots.iter() {
+        if fs.mutated {
+            let v = fb.use_var(fs.var);
+            fb.store(v, fs.ptr, 0);
+        }
+    }
+}
+
+fn emit_sync_one_array(fb: &mut FunctionBuilder, ctx: ValueId, av: &ArrVars) {
+    if !av.mutated {
+        return;
+    }
+    let sync_sig = Signature::new(vec![Type::Ptr, Type::Ptr], Type::Void);
+    let null_p = fb.iconst(Type::Ptr, 0);
+    let cur_ptr = fb.use_var(av.var_ptr);
+    let is_bound = fb.icmp_ne(cur_ptr, null_p);
+    let do_sync = fb.create_block();
+    let after = fb.create_block();
+    fb.br_if(is_bound, do_sync, after);
+    fb.switch_to_block(do_sync);
+    let saddr = fb.stack_addr(av.slot);
+    let cur_len = fb.use_var(av.var_len);
+    fb.store(cur_len, saddr, ARR_OFF_LEN);
+    let helper = if av.is_float {
+        "jit_arr_sync_f64"
+    } else {
+        "jit_arr_sync_i64"
+    };
+    let _ = fb.call_extern(helper, &sync_sig, &[ctx, saddr]);
+    fb.jump(after);
+    fb.switch_to_block(after);
+}
+
+fn emit_sync_all_arrays(fb: &mut FunctionBuilder, ctx: ValueId, arr_vars: &[Option<ArrVars>]) {
+    for opt in arr_vars.iter() {
+        if let Some(av) = opt {
+            emit_sync_one_array(fb, ctx, av);
+        }
+    }
+}
+
+fn to_f64(fb: &mut FunctionBuilder, v: ValueId, st: SpecTy) -> ValueId {
+    if st == SpecTy::Float {
+        v
+    } else {
+        fb.int_to_float(v, true, Type::F64)
+    }
+}
+
+struct EmitEnv<'a> {
+    proto: &'a Proto,
+    an: &'a Analysis,
+    ctx: ValueId,
+    rec_depth: Option<ValueId>,
+    regs: &'a RegVars,
+    arr_vars: &'a [Option<ArrVars>],
+    field_slots: &'a [FieldSlot],
+    deopt_blk: BlockId,
+    unwind_blk: Option<BlockId>,
+    is_rec_body: bool,
+}
+
+fn emit_bytecode_blocks(fb: &mut FunctionBuilder, env: &EmitEnv<'_>) -> Option<()> {
+    let proto = env.proto;
+    let an = env.an;
+    let ctx = env.ctx;
+    let rec_depth = env.rec_depth;
+    let regs = env.regs;
+    let arr_vars = env.arr_vars;
+    let field_slots = env.field_slots;
+    let deopt_blk = env.deopt_blk;
+    let unwind_blk = env.unwind_blk;
+    let is_rec_body = env.is_rec_body;
+
+    let ncode = proto.code.len();
+    let nblks = an.block_pcs.len();
+    let mut blks: Vec<BlockId> = Vec::with_capacity(nblks);
+    for _ in 0..nblks {
+        blks.push(fb.create_block());
+    }
+    fb.jump(blks[0]);
+
+    let zero = fb.iconst(Type::I64, 0);
+    let one = fb.iconst(Type::I64, 1);
+
+    let new_tbl_sig = Signature::new(vec![Type::Ptr, Type::I64, Type::I64], Type::I64);
+    let bind_sig = Signature::new(vec![Type::Ptr, Type::I64, Type::Ptr], Type::I64);
+    let grow_sig = Signature::new(vec![Type::Ptr, Type::Ptr, Type::I64], Type::I64);
+    let cset_sig = Signature::new(
+        vec![Type::Ptr, Type::I64, Type::I64, Type::I64, Type::I64],
+        Type::I64,
+    );
+    let cget_sig = Signature::new(
+        vec![Type::Ptr, Type::I64, Type::I64, Type::I64, Type::Ptr],
+        Type::I64,
+    );
+    let bin_i64_sig = Signature::new(vec![Type::I64, Type::I64], Type::I64);
+    let bin_f64_sig = Signature::new(vec![Type::F64, Type::F64], Type::F64);
+    let cmp_if_sig = Signature::new(vec![Type::I64, Type::F64], Type::I64);
+    let cmp_fi_sig = Signature::new(vec![Type::F64, Type::I64], Type::I64);
+
+    let scratch_slot = fb.create_stack_slot(8, 8);
+
+    for bi in 0..nblks {
+        let start_pc = an.block_pcs[bi];
+        let end_pc = if bi + 1 < nblks {
+            an.block_pcs[bi + 1]
+        } else {
+            ncode
+        };
+        fb.switch_to_block(blks[bi]);
+        let mut terminated = false;
+
+        for pc in start_pc..end_pc {
+            if terminated {
+                break;
+            }
+            if an.fused_concats.iter().any(|fc| fc.concat_pc == pc) {
+                continue;
+            }
+            let op = proto.code[pc];
+            let ot = an.op_ty[pc];
+
+            match op {
+                Op::LoadInt { dst, value } => {
+                    let v = fb.iconst(Type::I64, value as i64);
+                    regs.def(fb, dst as usize, SpecTy::Int, v);
+                }
+                Op::LoadBool { dst, value } => {
+                    let v = fb.bconst(value);
+                    regs.def(fb, dst as usize, SpecTy::Bool, v);
+                }
+                Op::LoadNil { dst, count } => {
+                    for k in 0..count as usize {
+                        regs.def(fb, dst as usize + k, SpecTy::Nil, zero);
+                    }
+                }
+                Op::LoadConst { dst, idx } => {
+                    let r = dst as usize;
+                    match &proto.constants[idx as usize] {
+                        ConstValue::Int(x) => {
+                            let v = fb.iconst(Type::I64, *x);
+                            regs.def(fb, r, SpecTy::Int, v);
+                        }
+                        ConstValue::Float(x) => {
+                            let v = fb.f64const(*x);
+                            regs.def(fb, r, SpecTy::Float, v);
+                        }
+                        ConstValue::Bool(b) => {
+                            let v = fb.bconst(*b);
+                            regs.def(fb, r, SpecTy::Bool, v);
+                        }
+                        ConstValue::Nil => {
+                            regs.def(fb, r, SpecTy::Nil, zero);
+                        }
+                        ConstValue::Str(_) => {
+                            if let GcValue::Str(sid) = proto.gc_consts[idx as usize] {
+                                let v = fb.iconst(Type::I64, sid as i64);
+                                regs.def(fb, r, SpecTy::Str, v);
+                            }
+                        }
+                    }
+                }
+                Op::Move { dst, src } => {
+                    if ot.src1 != SpecTy::SelfFunc {
+                        let v = regs.get(fb, src as usize, ot.src1);
+                        regs.def(fb, dst as usize, ot.dst, v);
+                    }
+                }
+                Op::Add { dst, lhs, rhs } => {
+                    let a = regs.get(fb, lhs as usize, ot.src1);
+                    let b = regs.get(fb, rhs as usize, ot.src2);
+                    let res = if ot.dst == SpecTy::Float {
+                        let af = to_f64(fb, a, ot.src1);
+                        let bf = to_f64(fb, b, ot.src2);
+                        fb.fadd(af, bf)
+                    } else {
+                        fb.add(a, b)
+                    };
+                    regs.def(fb, dst as usize, ot.dst, res);
+                }
+                Op::Sub { dst, lhs, rhs } => {
+                    let a = regs.get(fb, lhs as usize, ot.src1);
+                    let b = regs.get(fb, rhs as usize, ot.src2);
+                    let res = if ot.dst == SpecTy::Float {
+                        let af = to_f64(fb, a, ot.src1);
+                        let bf = to_f64(fb, b, ot.src2);
+                        fb.fsub(af, bf)
+                    } else {
+                        fb.sub(a, b)
+                    };
+                    regs.def(fb, dst as usize, ot.dst, res);
+                }
+                Op::Mul { dst, lhs, rhs } => {
+                    let a = regs.get(fb, lhs as usize, ot.src1);
+                    let b = regs.get(fb, rhs as usize, ot.src2);
+                    let res = if ot.dst == SpecTy::Float {
+                        let af = to_f64(fb, a, ot.src1);
+                        let bf = to_f64(fb, b, ot.src2);
+                        fb.fmul(af, bf)
+                    } else {
+                        fb.mul(a, b)
+                    };
+                    regs.def(fb, dst as usize, ot.dst, res);
+                }
+                Op::AddImm { dst, lhs, imm } => {
+                    let a = regs.get(fb, lhs as usize, ot.src1);
+                    let res = if ot.dst == SpecTy::Float {
+                        let c = fb.f64const(imm as f64);
+                        fb.fadd(a, c)
+                    } else {
+                        let c = fb.iconst(Type::I64, imm as i64);
+                        fb.add(a, c)
+                    };
+                    regs.def(fb, dst as usize, ot.dst, res);
+                }
+                Op::SubImm { dst, lhs, imm } => {
+                    let a = regs.get(fb, lhs as usize, ot.src1);
+                    let res = if ot.dst == SpecTy::Float {
+                        let c = fb.f64const(imm as f64);
+                        fb.fsub(a, c)
+                    } else {
+                        let c = fb.iconst(Type::I64, imm as i64);
+                        fb.sub(a, c)
+                    };
+                    regs.def(fb, dst as usize, ot.dst, res);
+                }
+                Op::MulImm { dst, lhs, imm } => {
+                    let a = regs.get(fb, lhs as usize, ot.src1);
+                    let res = if ot.dst == SpecTy::Float {
+                        let c = fb.f64const(imm as f64);
+                        fb.fmul(a, c)
+                    } else {
+                        let c = fb.iconst(Type::I64, imm as i64);
+                        fb.mul(a, c)
+                    };
+                    regs.def(fb, dst as usize, ot.dst, res);
+                }
+                Op::Div { dst, lhs, rhs } => {
+                    let af = to_f64(fb, regs.get(fb, lhs as usize, ot.src1), ot.src1);
+                    let bf = to_f64(fb, regs.get(fb, rhs as usize, ot.src2), ot.src2);
+                    let res = fb.fdiv(af, bf);
+                    regs.def(fb, dst as usize, SpecTy::Float, res);
+                }
+                Op::Pow { dst, lhs, rhs } => {
+                    let af = to_f64(fb, regs.get(fb, lhs as usize, ot.src1), ot.src1);
+                    let bf = to_f64(fb, regs.get(fb, rhs as usize, ot.src2), ot.src2);
+                    let res = fb
+                        .call_extern("jit_pow_f64", &bin_f64_sig, &[af, bf])
+                        .unwrap();
+                    regs.def(fb, dst as usize, SpecTy::Float, res);
+                }
+                Op::IDiv { dst, lhs, rhs } => {
+                    if ot.dst == SpecTy::Float {
+                        let af = to_f64(fb, regs.get(fb, lhs as usize, ot.src1), ot.src1);
+                        let bf = to_f64(fb, regs.get(fb, rhs as usize, ot.src2), ot.src2);
+                        let res = fb
+                            .call_extern("jit_idiv_f64", &bin_f64_sig, &[af, bf])
+                            .unwrap();
+                        regs.def(fb, dst as usize, SpecTy::Float, res);
+                    } else {
+                        let a = regs.get(fb, lhs as usize, SpecTy::Int);
+                        let b = regs.get(fb, rhs as usize, SpecTy::Int);
+                        let is_zero = fb.icmp_eq(b, zero);
+                        let cont = fb.create_block();
+                        fb.br_if(is_zero, deopt_blk, cont);
+                        fb.switch_to_block(cont);
+                        let res = fb
+                            .call_extern("jit_idiv_i64", &bin_i64_sig, &[a, b])
+                            .unwrap();
+                        regs.def(fb, dst as usize, SpecTy::Int, res);
+                    }
+                }
+                Op::Mod { dst, lhs, rhs } => {
+                    if ot.dst == SpecTy::Float {
+                        let af = to_f64(fb, regs.get(fb, lhs as usize, ot.src1), ot.src1);
+                        let bf = to_f64(fb, regs.get(fb, rhs as usize, ot.src2), ot.src2);
+                        let res = fb
+                            .call_extern("jit_mod_f64", &bin_f64_sig, &[af, bf])
+                            .unwrap();
+                        regs.def(fb, dst as usize, SpecTy::Float, res);
+                    } else {
+                        let a = regs.get(fb, lhs as usize, SpecTy::Int);
+                        let b = regs.get(fb, rhs as usize, SpecTy::Int);
+                        let is_zero = fb.icmp_eq(b, zero);
+                        let cont = fb.create_block();
+                        fb.br_if(is_zero, deopt_blk, cont);
+                        fb.switch_to_block(cont);
+                        let res = fb
+                            .call_extern("jit_mod_i64", &bin_i64_sig, &[a, b])
+                            .unwrap();
+                        regs.def(fb, dst as usize, SpecTy::Int, res);
+                    }
+                }
+                Op::BitAnd { dst, lhs, rhs } => {
+                    let a = regs.get(fb, lhs as usize, SpecTy::Int);
+                    let b = regs.get(fb, rhs as usize, SpecTy::Int);
+                    let res = fb.and(a, b);
+                    regs.def(fb, dst as usize, SpecTy::Int, res);
+                }
+                Op::BitOr { dst, lhs, rhs } => {
+                    let a = regs.get(fb, lhs as usize, SpecTy::Int);
+                    let b = regs.get(fb, rhs as usize, SpecTy::Int);
+                    let res = fb.or(a, b);
+                    regs.def(fb, dst as usize, SpecTy::Int, res);
+                }
+                Op::BitXor { dst, lhs, rhs } => {
+                    let a = regs.get(fb, lhs as usize, SpecTy::Int);
+                    let b = regs.get(fb, rhs as usize, SpecTy::Int);
+                    let res = fb.xor(a, b);
+                    regs.def(fb, dst as usize, SpecTy::Int, res);
+                }
+                Op::Shl { dst, lhs, rhs } => {
+                    let a = regs.get(fb, lhs as usize, SpecTy::Int);
+                    let b = regs.get(fb, rhs as usize, SpecTy::Int);
+                    let c64 = fb.iconst(Type::I64, 64);
+                    let is_pos = fb.icmp_sge(b, zero);
+                    let in_l = fb.icmp_ult(b, c64);
+                    let sl = fb.shl(a, b);
+                    let sh_l = fb.select(in_l, sl, zero);
+                    let nb = fb.neg(b);
+                    let in_r = fb.icmp_ult(nb, c64);
+                    let sr = fb.ushr(a, nb);
+                    let sh_r = fb.select(in_r, sr, zero);
+                    let res = fb.select(is_pos, sh_l, sh_r);
+                    regs.def(fb, dst as usize, SpecTy::Int, res);
+                }
+                Op::Shr { dst, lhs, rhs } => {
+                    let a = regs.get(fb, lhs as usize, SpecTy::Int);
+                    let b = regs.get(fb, rhs as usize, SpecTy::Int);
+                    let c64 = fb.iconst(Type::I64, 64);
+                    let is_pos = fb.icmp_sge(b, zero);
+                    let in_r = fb.icmp_ult(b, c64);
+                    let sr = fb.ushr(a, b);
+                    let sh_r = fb.select(in_r, sr, zero);
+                    let nb = fb.neg(b);
+                    let in_l = fb.icmp_ult(nb, c64);
+                    let sl = fb.shl(a, nb);
+                    let sh_l = fb.select(in_l, sl, zero);
+                    let res = fb.select(is_pos, sh_r, sh_l);
+                    regs.def(fb, dst as usize, SpecTy::Int, res);
+                }
+                Op::Neg { dst, src } => {
+                    let a = regs.get(fb, src as usize, ot.src1);
+                    let res = if ot.dst == SpecTy::Float {
+                        fb.fneg(a)
+                    } else {
+                        fb.neg(a)
+                    };
+                    regs.def(fb, dst as usize, ot.dst, res);
+                }
+                Op::BitNot { dst, src } => {
+                    let a = regs.get(fb, src as usize, SpecTy::Int);
+                    let res = fb.not(a);
+                    regs.def(fb, dst as usize, SpecTy::Int, res);
+                }
+                Op::Not { dst, src } => {
+                    let res = if ot.src1 == SpecTy::Bool {
+                        let a = regs.get(fb, src as usize, SpecTy::Bool);
+                        fb.not(a)
+                    } else if ot.src1 == SpecTy::Nil {
+                        fb.bconst(true)
+                    } else {
+                        fb.bconst(false)
+                    };
+                    regs.def(fb, dst as usize, SpecTy::Bool, res);
+                }
+                Op::Eq { dst, lhs, rhs }
+                | Op::Ne { dst, lhs, rhs }
+                | Op::Lt { dst, lhs, rhs }
+                | Op::Le { dst, lhs, rhs } => {
+                    let a = regs.get(fb, lhs as usize, ot.src1);
+                    let b = regs.get(fb, rhs as usize, ot.src2);
+                    let res = match (ot.src1, ot.src2) {
+                        (SpecTy::Float, SpecTy::Float) => match op {
+                            Op::Eq { .. } => fb.fcmp_eq(a, b),
+                            Op::Ne { .. } => fb.fcmp_ne(a, b),
+                            Op::Lt { .. } => fb.fcmp_lt(a, b),
+                            _ => fb.fcmp_le(a, b),
+                        },
+                        // Exact Lua 5.4 mixed `Int` / `Float` comparisons (preserves 64-bit
+                        // integer precision > 2^53 and handles NaN/Inf accurately).
+                        (SpecTy::Int, SpecTy::Float) => {
+                            let h = match op {
+                                Op::Eq { .. } | Op::Ne { .. } => "jit_int_eq_float",
+                                Op::Lt { .. } => "jit_int_lt_float",
+                                _ => "jit_int_le_float",
+                            };
+                            let r = fb.call_extern(h, &cmp_if_sig, &[a, b]).unwrap();
+                            if matches!(op, Op::Ne { .. }) {
+                                fb.icmp_eq(r, zero)
+                            } else {
+                                fb.icmp_ne(r, zero)
+                            }
+                        }
+                        (SpecTy::Float, SpecTy::Int) => {
+                            let (h, args_pair): (&str, [ValueId; 2]) = match op {
+                                Op::Eq { .. } | Op::Ne { .. } => ("jit_int_eq_float", [b, a]),
+                                Op::Lt { .. } => ("jit_float_lt_int", [a, b]),
+                                _ => ("jit_float_le_int", [a, b]),
+                            };
+                            let sig = if matches!(op, Op::Eq { .. } | Op::Ne { .. }) {
+                                &cmp_if_sig
+                            } else {
+                                &cmp_fi_sig
+                            };
+                            let r = fb.call_extern(h, sig, &args_pair).unwrap();
+                            if matches!(op, Op::Ne { .. }) {
+                                fb.icmp_eq(r, zero)
+                            } else {
+                                fb.icmp_ne(r, zero)
+                            }
+                        }
+                        _ => match op {
+                            Op::Eq { .. } => fb.icmp_eq(a, b),
+                            Op::Ne { .. } => fb.icmp_ne(a, b),
+                            Op::Lt { .. } => fb.icmp_slt(a, b),
+                            _ => fb.icmp_sle(a, b),
+                        },
+                    };
+                    regs.def(fb, dst as usize, SpecTy::Bool, res);
+                }
+                Op::Jump { target } => {
+                    fb.jump(blks[an.pc_to_blk[target as usize]]);
+                    terminated = true;
+                }
+                Op::JumpIfFalse { reg, target } => {
+                    let t_blk = blks[an.pc_to_blk[target as usize]];
+                    let f_blk = blks[an.pc_to_blk[pc + 1]];
+                    if ot.src1 == SpecTy::Bool {
+                        let cond = regs.get(fb, reg as usize, SpecTy::Bool);
+                        fb.br_if(cond, f_blk, t_blk);
+                    } else if ot.src1 == SpecTy::Nil {
+                        fb.jump(t_blk);
+                    } else {
+                        fb.jump(f_blk);
+                    }
+                    terminated = true;
+                }
+                Op::JumpIfTrue { reg, target } => {
+                    let t_blk = blks[an.pc_to_blk[target as usize]];
+                    let f_blk = blks[an.pc_to_blk[pc + 1]];
+                    if ot.src1 == SpecTy::Bool {
+                        let cond = regs.get(fb, reg as usize, SpecTy::Bool);
+                        fb.br_if(cond, t_blk, f_blk);
+                    } else if ot.src1 == SpecTy::Nil {
+                        fb.jump(f_blk);
+                    } else {
+                        fb.jump(t_blk);
+                    }
+                    terminated = true;
+                }
+                Op::JumpIfGeImm { lhs, imm, target } => {
+                    // Semantics: jump to `target` if `!(lhs < imm)` (must jump on Float NaN!).
+                    let a = regs.get(fb, lhs as usize, ot.src1);
+                    let t_blk = blks[an.pc_to_blk[target as usize]];
+                    let f_blk = blks[an.pc_to_blk[pc + 1]];
+                    if ot.src1 == SpecTy::Float {
+                        let c = fb.f64const(imm as f64);
+                        let is_lt = fb.fcmp_lt(a, c);
+                        fb.br_if(is_lt, f_blk, t_blk);
+                    } else {
+                        let c = fb.iconst(Type::I64, imm as i64);
+                        let cond = fb.icmp_sge(a, c);
+                        fb.br_if(cond, t_blk, f_blk);
+                    }
+                    terminated = true;
+                }
+                Op::JumpIfGtImm { lhs, imm, target } => {
+                    // Semantics: jump to `target` if `!(lhs <= imm)` (must jump on Float NaN!).
+                    let a = regs.get(fb, lhs as usize, ot.src1);
+                    let t_blk = blks[an.pc_to_blk[target as usize]];
+                    let f_blk = blks[an.pc_to_blk[pc + 1]];
+                    if ot.src1 == SpecTy::Float {
+                        let c = fb.f64const(imm as f64);
+                        let is_le = fb.fcmp_le(a, c);
+                        fb.br_if(is_le, f_blk, t_blk);
+                    } else {
+                        let c = fb.iconst(Type::I64, imm as i64);
+                        let cond = fb.icmp_sgt(a, c);
+                        fb.br_if(cond, t_blk, f_blk);
+                    }
+                    terminated = true;
+                }
+                Op::ForPrep { base, exit_target } => {
+                    let b = base as usize;
+                    let lt = ot.dst;
+                    let exit_blk = blks[an.pc_to_blk[exit_target as usize]];
+                    let body_blk = blks[an.pc_to_blk[pc + 1]];
+                    let is_step1 = matches!(
+                        proto.code.get((exit_target as usize).wrapping_sub(1)),
+                        Some(Op::ForLoopStep1 { base: b2, .. }) if *b2 == base
+                    );
+                    if lt == SpecTy::Int {
+                        let init = regs.get(fb, b, SpecTy::Int);
+                        let lim = regs.get(fb, b + 1, SpecTy::Int);
+                        if is_step1 {
+                            let max_v = fb.iconst(Type::I64, i64::MAX);
+                            let is_max = fb.icmp_eq(lim, max_v);
+                            let ok_blk = fb.create_block();
+                            fb.br_if(is_max, deopt_blk, ok_blk);
+                            fb.switch_to_block(ok_blk);
+                            let skip = fb.icmp_sgt(init, lim);
+                            fb.br_if(skip, exit_blk, body_blk);
+                        } else {
+                            let step = regs.get(fb, b + 2, SpecTy::Int);
+                            let is_z = fb.icmp_eq(step, zero);
+                            let nz_blk = fb.create_block();
+                            fb.br_if(is_z, deopt_blk, nz_blk);
+                            fb.switch_to_block(nz_blk);
+
+                            let pos_blk = fb.create_block();
+                            let neg_blk = fb.create_block();
+                            let is_pos = fb.icmp_sgt(step, zero);
+                            fb.br_if(is_pos, pos_blk, neg_blk);
+
+                            fb.switch_to_block(pos_blk);
+                            let skip_p = fb.icmp_sgt(init, lim);
+                            let run_p = fb.create_block();
+                            fb.br_if(skip_p, exit_blk, run_p);
+                            fb.switch_to_block(run_p);
+                            let diff_p = fb.sub(lim, init);
+                            let rem_p = fb.udiv(diff_p, step);
+                            regs.def(fb, b + 1, SpecTy::Int, rem_p);
+                            regs.def(fb, b + 3, SpecTy::Int, init);
+                            fb.jump(body_blk);
+
+                            fb.switch_to_block(neg_blk);
+                            let skip_n = fb.icmp_slt(init, lim);
+                            let run_n = fb.create_block();
+                            fb.br_if(skip_n, exit_blk, run_n);
+                            fb.switch_to_block(run_n);
+                            let diff_n = fb.sub(init, lim);
+                            let nstep = fb.neg(step);
+                            let rem_n = fb.udiv(diff_n, nstep);
+                            regs.def(fb, b + 1, SpecTy::Int, rem_n);
+                            regs.def(fb, b + 3, SpecTy::Int, init);
+                            fb.jump(body_blk);
+                        }
+                    } else {
+                        let init = to_f64(fb, regs.get(fb, b, ot.src1), ot.src1);
+                        let lim = to_f64(fb, regs.get(fb, b + 1, ot.src2), ot.src2);
+                        let step = to_f64(fb, regs.get(fb, b + 2, ot.src3), ot.src3);
+                        regs.def(fb, b, SpecTy::Float, init);
+                        regs.def(fb, b + 1, SpecTy::Float, lim);
+                        regs.def(fb, b + 2, SpecTy::Float, step);
+                        regs.def(fb, b + 3, SpecTy::Float, init);
+                        let fz = fb.f64const(0.0);
+                        let is_z = fb.fcmp_eq(step, fz);
+                        let nz_blk = fb.create_block();
+                        fb.br_if(is_z, deopt_blk, nz_blk);
+                        fb.switch_to_block(nz_blk);
+
+                        // Lua 5.4: check `step < 0.0` so `NaN` takes the positive branch
+                        // (`init <= lim` / `next <= lim` is false on NaN -> exits cleanly).
+                        let is_neg = fb.fcmp_lt(step, fz);
+                        let pos_blk = fb.create_block();
+                        let neg_blk = fb.create_block();
+                        fb.br_if(is_neg, neg_blk, pos_blk);
+
+                        fb.switch_to_block(pos_blk);
+                        let ok_p = fb.fcmp_le(init, lim);
+                        fb.br_if(ok_p, body_blk, exit_blk);
+
+                        fb.switch_to_block(neg_blk);
+                        let ok_n = fb.fcmp_ge(init, lim);
+                        fb.br_if(ok_n, body_blk, exit_blk);
+                    }
+                    terminated = true;
+                }
+                Op::ForLoopStep1 { base, body_target } => {
+                    let b = base as usize;
+                    let body_blk = blks[an.pc_to_blk[body_target as usize]];
+                    let exit_blk = blks[an.pc_to_blk[pc + 1]];
+                    if ot.dst == SpecTy::Int {
+                        let idx = regs.get(fb, b, SpecTy::Int);
+                        let lim = regs.get(fb, b + 1, SpecTy::Int);
+                        let next_idx = fb.add(idx, one);
+                        regs.def(fb, b, SpecTy::Int, next_idx);
+                        let cont = fb.icmp_sle(next_idx, lim);
+                        fb.br_if(cont, body_blk, exit_blk);
+                    } else {
+                        let idx = regs.get(fb, b, SpecTy::Float);
+                        let lim = regs.get(fb, b + 1, SpecTy::Float);
+                        let fone = fb.f64const(1.0);
+                        let next_idx = fb.fadd(idx, fone);
+                        regs.def(fb, b, SpecTy::Float, next_idx);
+                        let cont = fb.fcmp_le(next_idx, lim);
+                        fb.br_if(cont, body_blk, exit_blk);
+                    }
+                    terminated = true;
+                }
+                Op::ForLoop { base, body_target } => {
+                    let b = base as usize;
+                    let body_blk = blks[an.pc_to_blk[body_target as usize]];
+                    let exit_blk = blks[an.pc_to_blk[pc + 1]];
+                    if ot.dst == SpecTy::Int {
+                        let rem = regs.get(fb, b + 1, SpecTy::Int);
+                        let has_more = fb.icmp_ne(rem, zero);
+                        let step_blk = fb.create_block();
+                        fb.br_if(has_more, step_blk, exit_blk);
+                        fb.switch_to_block(step_blk);
+                        let idx = regs.get(fb, b, SpecTy::Int);
+                        let step = regs.get(fb, b + 2, SpecTy::Int);
+                        let next_idx = fb.add(idx, step);
+                        let next_rem = fb.sub(rem, one);
+                        regs.def(fb, b, SpecTy::Int, next_idx);
+                        regs.def(fb, b + 1, SpecTy::Int, next_rem);
+                        regs.def(fb, b + 3, SpecTy::Int, next_idx);
+                        fb.jump(body_blk);
+                    } else {
+                        let idx = regs.get(fb, b, SpecTy::Float);
+                        let lim = regs.get(fb, b + 1, SpecTy::Float);
+                        let step = regs.get(fb, b + 2, SpecTy::Float);
+                        let next_idx = fb.fadd(idx, step);
+                        regs.def(fb, b, SpecTy::Float, next_idx);
+                        regs.def(fb, b + 3, SpecTy::Float, next_idx);
+                        let fz = fb.f64const(0.0);
+                        let is_neg = fb.fcmp_lt(step, fz);
+                        let ok_p = fb.fcmp_le(next_idx, lim);
+                        let ok_n = fb.fcmp_ge(next_idx, lim);
+                        let cont = fb.select(is_neg, ok_n, ok_p);
+                        fb.br_if(cont, body_blk, exit_blk);
+                    }
+                    terminated = true;
+                }
+                Op::NewTable {
+                    dst,
+                    array_hint,
+                    hash_hint,
+                } => {
+                    let r = dst as usize;
+                    // If `r` already holds a bound local array (e.g. `NewTable` inside a loop),
+                    // sync its `Vec::len` before rebinding the slot to the newly created table!
+                    if let Some(ref av) = arr_vars[r] {
+                        emit_sync_one_array(fb, ctx, av);
+                    }
+                    let ah = fb.iconst(Type::I64, array_hint as i64);
+                    let hh = fb.iconst(Type::I64, hash_hint as i64);
+                    let tid = fb
+                        .call_extern("jit_new_table", &new_tbl_sig, &[ctx, ah, hh])
+                        .unwrap();
+                    let ok = fb.icmp_sge(tid, zero);
+                    let next = fb.create_block();
+                    fb.br_if(ok, next, deopt_blk);
+                    fb.switch_to_block(next);
+                    regs.def(fb, r, SpecTy::IntTable, tid);
+
+                    if let Some(ref av) = arr_vars[r] {
+                        let saddr = fb.stack_addr(av.slot);
+                        let helper = if av.is_float {
+                            "jit_arr_bind_f64"
+                        } else {
+                            "jit_arr_bind_i64"
+                        };
+                        let bok = fb
+                            .call_extern(helper, &bind_sig, &[ctx, tid, saddr])
+                            .unwrap();
+                        let b_ok = fb.icmp_ne(bok, zero);
+                        let bnext = fb.create_block();
+                        fb.br_if(b_ok, bnext, deopt_blk);
+                        fb.switch_to_block(bnext);
+                        let p = fb.load(Type::Ptr, saddr, ARR_OFF_PTR);
+                        let l = fb.load(Type::I64, saddr, ARR_OFF_LEN);
+                        let c = fb.load(Type::I64, saddr, ARR_OFF_CAP);
+                        fb.def_var(av.var_ptr, p);
+                        fb.def_var(av.var_len, l);
+                        fb.def_var(av.var_cap, c);
+                    }
+                }
+                Op::GetTable { dst, table, key } => {
+                    let tr = table as usize;
+                    if let Some(fc) = an.fused_concats.iter().find(|c| c.use_pc == pc) {
+                        let tid = regs.get(fb, tr, SpecTy::IntTable);
+                        let psid = fb.iconst(Type::I64, fc.prefix_sid as i64);
+                        let iv = regs.get(fb, fc.idx_reg, SpecTy::Int);
+                        let out_p = fb.stack_addr(scratch_slot);
+                        let ok = fb
+                            .call_extern(
+                                "jit_concat_str_int_get_i64",
+                                &cget_sig,
+                                &[ctx, tid, psid, iv, out_p],
+                            )
+                            .unwrap();
+                        let is_ok = fb.icmp_ne(ok, zero);
+                        let next = fb.create_block();
+                        fb.br_if(is_ok, next, deopt_blk);
+                        fb.switch_to_block(next);
+                        let val = fb.load(Type::I64, out_p, 0);
+                        regs.def(fb, dst as usize, SpecTy::Int, val);
+                    } else {
+                        let av = arr_vars[tr].as_ref()?;
+                        let k = regs.get(fb, key as usize, SpecTy::Int);
+                        let idx0 = fb.sub(k, one);
+                        let len = fb.use_var(av.var_len);
+                        let in_bounds = fb.icmp_ult(idx0, len);
+                        let hit = fb.create_block();
+                        fb.br_if(in_bounds, hit, deopt_blk);
+                        fb.switch_to_block(hit);
+                        let ptr = fb.use_var(av.var_ptr);
+                        let three = fb.iconst(Type::I64, 3);
+                        let byte_off = fb.shl(idx0, three);
+                        let elem_ptr = fb.ptr_add(ptr, byte_off);
+                        let ety = if av.is_float { Type::F64 } else { Type::I64 };
+                        let v = fb.load(ety, elem_ptr, 0);
+                        regs.def(fb, dst as usize, ot.dst, v);
+                    }
+                }
+                Op::SetTable { table, key, val } => {
+                    let tr = table as usize;
+                    if let Some(fc) = an.fused_concats.iter().find(|c| c.use_pc == pc) {
+                        let tid = regs.get(fb, tr, SpecTy::IntTable);
+                        let psid = fb.iconst(Type::I64, fc.prefix_sid as i64);
+                        let iv = regs.get(fb, fc.idx_reg, SpecTy::Int);
+                        let vv = regs.get(fb, val as usize, SpecTy::Int);
+                        let ok = fb
+                            .call_extern(
+                                "jit_concat_str_int_set_i64",
+                                &cset_sig,
+                                &[ctx, tid, psid, iv, vv],
+                            )
+                            .unwrap();
+                        let is_ok = fb.icmp_ne(ok, zero);
+                        let next = fb.create_block();
+                        fb.br_if(is_ok, next, deopt_blk);
+                        fb.switch_to_block(next);
+                    } else {
+                        let av = arr_vars[tr].as_ref()?;
+                        let k = regs.get(fb, key as usize, SpecTy::Int);
+                        let vv = regs.get(fb, val as usize, ot.src2);
+                        let idx0 = fb.sub(k, one);
+                        let len = fb.use_var(av.var_len);
+                        let three = fb.iconst(Type::I64, 3);
+
+                        let in_bounds = fb.icmp_ult(idx0, len);
+                        let overwrite_blk = fb.create_block();
+                        let check_append_blk = fb.create_block();
+                        let done_blk = fb.create_block();
+                        fb.br_if(in_bounds, overwrite_blk, check_append_blk);
+
+                        fb.switch_to_block(overwrite_blk);
+                        let ptr = fb.use_var(av.var_ptr);
+                        let boff = fb.shl(idx0, three);
+                        let eptr = fb.ptr_add(ptr, boff);
+                        fb.store(vv, eptr, 0);
+                        fb.jump(done_blk);
+
+                        fb.switch_to_block(check_append_blk);
+                        let is_append = fb.icmp_eq(idx0, len);
+                        let append_blk = fb.create_block();
+                        fb.br_if(is_append, append_blk, deopt_blk);
+
+                        fb.switch_to_block(append_blk);
+                        let cap = fb.use_var(av.var_cap);
+                        let has_cap = fb.icmp_ult(len, cap);
+                        let grow_blk = fb.create_block();
+                        let write_append_blk = fb.create_block();
+                        fb.br_if(has_cap, write_append_blk, grow_blk);
+
+                        fb.switch_to_block(grow_blk);
+                        let saddr = fb.stack_addr(av.slot);
+                        fb.store(len, saddr, ARR_OFF_LEN);
+                        let need = fb.add(len, one);
+                        let grow_fn = if av.is_float {
+                            "jit_arr_grow_f64"
+                        } else {
+                            "jit_arr_grow_i64"
+                        };
+                        let gok = fb
+                            .call_extern(grow_fn, &grow_sig, &[ctx, saddr, need])
+                            .unwrap();
+                        let g_ok = fb.icmp_ne(gok, zero);
+                        let after_grow = fb.create_block();
+                        fb.br_if(g_ok, after_grow, deopt_blk);
+                        fb.switch_to_block(after_grow);
+                        let new_ptr = fb.load(Type::Ptr, saddr, ARR_OFF_PTR);
+                        let new_cap = fb.load(Type::I64, saddr, ARR_OFF_CAP);
+                        fb.def_var(av.var_ptr, new_ptr);
+                        fb.def_var(av.var_cap, new_cap);
+                        fb.jump(write_append_blk);
+
+                        fb.switch_to_block(write_append_blk);
+                        let wptr = fb.use_var(av.var_ptr);
+                        let woff = fb.shl(len, three);
+                        let weptr = fb.ptr_add(wptr, woff);
+                        fb.store(vv, weptr, 0);
+                        let new_len = fb.add(len, one);
+                        fb.def_var(av.var_len, new_len);
+                        fb.jump(done_blk);
+
+                        fb.switch_to_block(done_blk);
+                    }
+                }
+                Op::GetField { dst, key_const, .. } => {
+                    let SpecTy::FieldTable(pidx) = ot.src2 else {
+                        return None;
+                    };
+                    let GcValue::Str(sid) = proto.gc_consts[key_const as usize] else {
+                        return None;
+                    };
+                    let &fi = an.field_map.get(&(pidx as usize, sid))?;
+                    let v = fb.use_var(field_slots[fi].var);
+                    regs.def(fb, dst as usize, ot.dst, v);
+                }
+                Op::SetField { key_const, val, .. } => {
+                    let SpecTy::FieldTable(pidx) = ot.src2 else {
+                        return None;
+                    };
+                    let GcValue::Str(sid) = proto.gc_consts[key_const as usize] else {
+                        return None;
+                    };
+                    let &fi = an.field_map.get(&(pidx as usize, sid))?;
+                    let v = regs.get(fb, val as usize, ot.src1);
+                    fb.def_var(field_slots[fi].var, v);
+                }
+                Op::GetTabUp { .. } | Op::GetUpval { .. } => {}
+                Op::Call { func, nargs, nrets } => {
+                    let depth = rec_depth?;
+                    let next_depth = fb.add(depth, one);
+                    let mut cargs: Vec<ValueId> = Vec::with_capacity(2 + nargs as usize);
+                    cargs.push(ctx);
+                    cargs.push(next_depth);
+                    for k in 0..nargs as usize {
+                        cargs.push(regs.get(fb, func as usize + 1 + k, an.param_types[k]));
+                    }
+                    let ret_cg = if an.ret_ty == SpecTy::Nil {
+                        Type::I64
+                    } else {
+                        an.ret_ty.to_cg_type()
+                    };
+                    let res = fb.call("lua_body", cargs.as_slice(), ret_cg).unwrap();
+                    // Propagate callee deopt immediately so double-recursion overflow
+                    // unwinds in O(depth) instead of O(2^depth).
+                    if let Some(uw_blk) = unwind_blk {
+                        let dpc = fb.load(Type::I64, ctx, CTX_OFF_DEOPT_PC);
+                        let did_deopt = fb.icmp_sge(dpc, zero);
+                        let cont_blk = fb.create_block();
+                        fb.br_if(did_deopt, uw_blk, cont_blk);
+                        fb.switch_to_block(cont_blk);
+                    }
+                    if nrets == 1 {
+                        regs.def(fb, func as usize, an.ret_ty, res);
+                    }
+                }
+                Op::TailCall { func, nargs } => {
+                    // True zero-stack native tail-call optimization: stage all new
+                    // arguments first (safe for swaps like `f(b, a)`), then assign into
+                    // parameter registers and jump back to `blks[0]`!
+                    let mut staged: Vec<ValueId> = Vec::with_capacity(nargs as usize);
+                    for k in 0..nargs as usize {
+                        staged.push(regs.get(fb, func as usize + 1 + k, an.param_types[k]));
+                    }
+                    for k in 0..nargs as usize {
+                        regs.def(fb, k, an.param_types[k], staged[k]);
+                    }
+                    fb.jump(blks[0]);
+                    terminated = true;
+                }
+                Op::Return { start, count } => {
+                    if is_rec_body {
+                        if count == 0 || an.ret_ty == SpecTy::Nil {
+                            fb.ret(zero);
+                        } else {
+                            let v = regs.get(fb, start as usize, ot.src1);
+                            fb.ret(v);
+                        }
+                    } else {
+                        emit_sync_all_arrays(fb, ctx, arr_vars);
+                        emit_flush_fields(fb, field_slots);
+                        if count == 0 || an.ret_ty == SpecTy::Nil {
+                            fb.store(zero, ctx, CTX_OFF_RET_COUNT);
+                        } else {
+                            fb.store(one, ctx, CTX_OFF_RET_COUNT);
+                            let rt = ot.src1;
+                            let rtag = fb.iconst(Type::I64, rt.raw_tag() as i64);
+                            fb.store(rtag, ctx, CTX_OFF_RET_TAG);
+                            let v = regs.get(fb, start as usize, rt);
+                            if rt == SpecTy::Float {
+                                fb.store(v, ctx, CTX_OFF_RET_BITS);
+                            } else if rt == SpecTy::Bool {
+                                let b64 = fb.zext(v, Type::I64);
+                                fb.store(b64, ctx, CTX_OFF_RET_BITS);
+                            } else {
+                                fb.store(v, ctx, CTX_OFF_RET_BITS);
+                            }
+                        }
+                        fb.ret(zero);
+                    }
+                    terminated = true;
+                }
+                _ => return None,
+            }
+        }
+
+        if !terminated {
+            if bi + 1 < nblks {
+                fb.jump(blks[bi + 1]);
+            } else if is_rec_body {
+                fb.ret(zero);
+            } else {
+                emit_sync_all_arrays(fb, ctx, arr_vars);
+                emit_flush_fields(fb, field_slots);
+                fb.store(zero, ctx, CTX_OFF_RET_COUNT);
+                fb.ret(zero);
+            }
+        }
+    }
+
+    Some(())
+}

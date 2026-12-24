@@ -2,6 +2,24 @@
 //! `<const>` immutability, `<close>` to-be-closed cleanup, `goto`/`::label::`
 //! visibility validation, multi-returns, varargs, and tail calls.
 
+#[cfg(feature = "jit")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(feature = "jit")]
+static NEXT_PROTO_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "jit")]
+#[inline]
+fn next_proto_id() -> u64 {
+    NEXT_PROTO_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "jit"))]
+#[inline]
+fn next_proto_id() -> u64 {
+    0
+}
+
 use crate::{
     ast::{
         BinOp, Expr, ExprKind, FuncBody, LocalAttr, LocalName, Stmt, StmtKind, TableField, UnOp,
@@ -231,6 +249,8 @@ impl Compiler {
 
         let fs = self.funcs.pop().expect("active FuncState");
         Ok(Proto {
+            id: next_proto_id(),
+            jit_blacklisted: std::cell::Cell::new(false),
             source: self.source.clone(),
             name: fs.name,
             line_defined: fs.line_defined,
@@ -1901,6 +1921,13 @@ impl Compiler {
             Op::TailCall {
                 func: func_reg,
                 nargs,
+            },
+            expr.line,
+        );
+        self.current_mut().emit(
+            Op::Return {
+                start: func_reg,
+                count: MULTRET,
             },
             expr.line,
         );

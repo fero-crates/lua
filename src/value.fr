@@ -213,10 +213,244 @@ impl TableKey {
     }
 }
 
+/// `#[repr(C)]` flat tagged representation of [`GcValue`] used in hash entries
+/// and JIT entry/exit frames for zero-cost native memory loads/stores.
+pub(crate) const TAG_NIL: u64 = 0;
+pub(crate) const TAG_BOOL: u64 = 1;
+pub(crate) const TAG_INT: u64 = 2;
+pub(crate) const TAG_FLOAT: u64 = 3;
+pub(crate) const TAG_STR: u64 = 4;
+pub(crate) const TAG_TABLE: u64 = 5;
+pub(crate) const TAG_FUNC: u64 = 6;
+pub(crate) const TAG_THREAD: u64 = 7;
+pub(crate) const TAG_USERDATA: u64 = 8;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct RawVal {
+    pub(crate) tag: u64,
+    pub(crate) bits: u64,
+}
+
+impl RawVal {
+    #[inline]
+    pub(crate) fn nil() -> RawVal {
+        RawVal {
+            tag: TAG_NIL,
+            bits: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_gc(v: GcValue) -> RawVal {
+        match v {
+            GcValue::Nil => RawVal {
+                tag: TAG_NIL,
+                bits: 0,
+            },
+            GcValue::Bool(b) => RawVal {
+                tag: TAG_BOOL,
+                bits: b as u64,
+            },
+            GcValue::Int(i) => RawVal {
+                tag: TAG_INT,
+                bits: i as u64,
+            },
+            GcValue::Float(f) => RawVal {
+                tag: TAG_FLOAT,
+                bits: f.to_bits(),
+            },
+            GcValue::Str(id) => RawVal {
+                tag: TAG_STR,
+                bits: id as u64,
+            },
+            GcValue::Table(id) => RawVal {
+                tag: TAG_TABLE,
+                bits: id as u64,
+            },
+            GcValue::Func(id) => RawVal {
+                tag: TAG_FUNC,
+                bits: id as u64,
+            },
+            GcValue::Thread(id) => RawVal {
+                tag: TAG_THREAD,
+                bits: id as u64,
+            },
+            GcValue::UserData(id) => RawVal {
+                tag: TAG_USERDATA,
+                bits: id as u64,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn to_gc(self) -> GcValue {
+        match self.tag {
+            TAG_BOOL => GcValue::Bool(self.bits != 0),
+            TAG_INT => GcValue::Int(self.bits as i64),
+            TAG_FLOAT => GcValue::Float(f64::from_bits(self.bits)),
+            TAG_STR => GcValue::Str(self.bits as usize),
+            TAG_TABLE => GcValue::Table(self.bits as usize),
+            TAG_FUNC => GcValue::Func(self.bits as usize),
+            TAG_THREAD => GcValue::Thread(self.bits as usize),
+            TAG_USERDATA => GcValue::UserData(self.bits as usize),
+            _ => GcValue::Nil,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_nil(self) -> bool {
+        self.tag == TAG_NIL
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct HashEntry {
     pub(crate) key: TableKey,
-    pub(crate) value: GcValue,
+    pub(crate) raw: RawVal,
+}
+
+impl HashEntry {
+    #[inline]
+    pub(crate) fn value(self) -> GcValue {
+        self.raw.to_gc()
+    }
+
+    #[inline]
+    pub(crate) fn set_value(&mut self, v: GcValue) {
+        self.raw = RawVal::from_gc(v);
+    }
+}
+
+/// Dense 1-based array storage specialized for unboxed homogeneous `i64` and `f64`
+/// sequences, falling back transparently to `Mixed(Vec<GcValue>)` when heterogeneous
+/// or `nil` elements are written.
+#[derive(Clone, Debug)]
+pub(crate) enum TableArray {
+    Empty,
+    Ints(Vec<i64>),
+    Floats(Vec<f64>),
+    Mixed(Vec<GcValue>),
+}
+
+impl TableArray {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            TableArray::Empty => 0,
+            TableArray::Ints(v) => v.len(),
+            TableArray::Floats(v) => v.len(),
+            TableArray::Mixed(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        match self {
+            TableArray::Empty => 0,
+            TableArray::Ints(v) => v.capacity() * 8,
+            TableArray::Floats(v) => v.capacity() * 8,
+            TableArray::Mixed(v) => v.capacity() * 16,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> GcValue {
+        match self {
+            TableArray::Empty => GcValue::Nil,
+            TableArray::Ints(v) => GcValue::Int(v[idx]),
+            TableArray::Floats(v) => GcValue::Float(v[idx]),
+            TableArray::Mixed(v) => v[idx],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_nil_at(&self, idx: usize) -> bool {
+        match self {
+            TableArray::Mixed(v) => v[idx].is_nil(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_existing(&mut self, idx: usize, val: GcValue) {
+        match (self, val) {
+            (TableArray::Ints(v), GcValue::Int(x)) => {
+                v.as_mut_slice()[idx] = x;
+            }
+            (TableArray::Floats(v), GcValue::Float(x)) => {
+                v.as_mut_slice()[idx] = x;
+            }
+            (TableArray::Mixed(v), val) => {
+                v.as_mut_slice()[idx] = val;
+            }
+            (me, val) => {
+                me.promote_to_mixed();
+                if let TableArray::Mixed(v) = me {
+                    v.as_mut_slice()[idx] = val;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, val: GcValue) {
+        match (self, val) {
+            (me @ TableArray::Empty, GcValue::Int(x)) => {
+                let mut v = Vec::with_capacity(8);
+                v.push(x);
+                *me = TableArray::Ints(v);
+            }
+            (me @ TableArray::Empty, GcValue::Float(x)) => {
+                let mut v = Vec::with_capacity(8);
+                v.push(x);
+                *me = TableArray::Floats(v);
+            }
+            (me @ TableArray::Empty, val) => {
+                let mut v = Vec::with_capacity(8);
+                v.push(val);
+                *me = TableArray::Mixed(v);
+            }
+            (TableArray::Ints(v), GcValue::Int(x)) => {
+                v.push(x);
+            }
+            (TableArray::Floats(v), GcValue::Float(x)) => {
+                v.push(x);
+            }
+            (TableArray::Mixed(v), val) => {
+                v.push(val);
+            }
+            (me, val) => {
+                me.promote_to_mixed();
+                if let TableArray::Mixed(v) = me {
+                    v.push(val);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn promote_to_mixed(&mut self) {
+        let cur = std::mem::replace(self, TableArray::Empty);
+        let mixed = match cur {
+            TableArray::Empty => Vec::new(),
+            TableArray::Ints(v) => {
+                let mut out = Vec::with_capacity(v.len() + 4);
+                for x in v.iter() {
+                    out.push(GcValue::Int(*x));
+                }
+                out
+            }
+            TableArray::Floats(v) => {
+                let mut out = Vec::with_capacity(v.len() + 4);
+                for x in v.iter() {
+                    out.push(GcValue::Float(*x));
+                }
+                out
+            }
+            TableArray::Mixed(v) => v,
+        };
+        *self = TableArray::Mixed(mixed);
+    }
 }
 
 const EMPTY_BUCKET: u32 = u32::MAX;
@@ -250,7 +484,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 /// `#t` semantics.
 #[derive(Clone, Debug)]
 pub(crate) struct LuaTable {
-    pub(crate) array: Vec<GcValue>,
+    pub(crate) array: TableArray,
     pub(crate) entries: Vec<HashEntry>,
     pub(crate) buckets: Vec<u32>,
     pub(crate) live_hash: usize,
@@ -262,6 +496,7 @@ pub(crate) struct LuaTable {
 
 impl LuaTable {
     pub(crate) fn new(array_hint: usize, hash_hint: usize) -> LuaTable {
+        let _ = array_hint;
         let bucket_cap = if hash_hint == 0 {
             0
         } else {
@@ -273,7 +508,7 @@ impl LuaTable {
             vec![EMPTY_BUCKET; bucket_cap]
         };
         LuaTable {
-            array: Vec::with_capacity(array_hint),
+            array: TableArray::Empty,
             entries: Vec::with_capacity(hash_hint),
             buckets,
             live_hash: 0,
@@ -284,7 +519,9 @@ impl LuaTable {
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {
-        96 + self.array.capacity() * 16 + self.entries.capacity() * 32 + self.buckets.capacity() * 4
+        96 + self.array.capacity_bytes()
+            + self.entries.capacity() * 32
+            + self.buckets.capacity() * 4
     }
 
     #[inline]
@@ -330,11 +567,11 @@ impl LuaTable {
         };
         if let TableKey::Int(i) = tk {
             if i >= 1 && (i as usize) <= self.array.len() {
-                return self.array[(i - 1) as usize];
+                return self.array.get((i - 1) as usize);
             }
         }
         self.find_entry(tk)
-            .map_or(GcValue::Nil, |idx| self.entries[idx].value)
+            .map_or(GcValue::Nil, |idx| self.entries[idx].value())
     }
 
     #[inline]
@@ -363,7 +600,55 @@ impl LuaTable {
     #[inline]
     pub(crate) fn raw_get_str(&self, str_id: usize) -> GcValue {
         self.find_entry_str(str_id)
-            .map_or(GcValue::Nil, |idx| self.entries[idx].value)
+            .map_or(GcValue::Nil, |idx| self.entries[idx].value())
+    }
+
+    /// Single-probe fast path for inserting or updating a string-keyed `i64` entry.
+    #[inline]
+    pub(crate) fn raw_set_str_i64(&mut self, str_id: usize, val: i64) {
+        if self.entries.len() > 64 && self.live_hash * 4 < self.entries.len() {
+            self.compact_hash();
+        }
+        if self.buckets.is_empty() || (self.entries.len() + 1) * 4 >= self.buckets.len() * 3 {
+            let next_cap = (self.buckets.len() * 2).max(16);
+            if self.entries.capacity() < next_cap / 2 {
+                self.entries.reserve(next_cap / 2 - self.entries.len());
+            }
+            self.rehash_buckets(next_cap);
+        }
+        let tk = TableKey::Str(str_id);
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash_table_key(tk) as usize) & mask;
+        let buckets = self.buckets.as_mut_slice();
+        let entries = self.entries.as_mut_slice();
+        loop {
+            let idx = buckets[slot];
+            if idx == EMPTY_BUCKET {
+                let new_idx = self.entries.len();
+                buckets[slot] = new_idx as u32;
+                self.entries.push(HashEntry {
+                    key: tk,
+                    raw: RawVal {
+                        tag: TAG_INT,
+                        bits: val as u64,
+                    },
+                });
+                self.live_hash += 1;
+                return;
+            }
+            let e = &mut entries[idx as usize];
+            if e.key == tk {
+                if e.raw.is_nil() {
+                    self.live_hash += 1;
+                }
+                e.raw = RawVal {
+                    tag: TAG_INT,
+                    bits: val as u64,
+                };
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     pub(crate) fn raw_set(&mut self, key: GcValue, val: GcValue) -> Result<(), &'static str> {
@@ -373,7 +658,7 @@ impl LuaTable {
                 let ui = i as usize;
                 let alen = self.array.len();
                 if ui <= alen {
-                    self.array.as_mut_slice()[ui - 1] = val;
+                    self.array.set_existing(ui - 1, val);
                     return Ok(());
                 }
                 if ui == alen + 1
@@ -388,9 +673,9 @@ impl LuaTable {
 
         if let Some(idx) = self.find_entry(tk) {
             let entries = self.entries.as_mut_slice();
-            let was_nil = entries[idx].value.is_nil();
+            let was_nil = entries[idx].raw.is_nil();
             let now_nil = val.is_nil();
-            entries[idx].value = val;
+            entries[idx].set_value(val);
             if was_nil && !now_nil {
                 self.live_hash += 1;
             } else if !was_nil && now_nil && self.live_hash > 0 {
@@ -419,7 +704,7 @@ impl LuaTable {
         let idx = self.entries.len();
         self.entries.push(HashEntry {
             key: tk,
-            value: val,
+            raw: RawVal::from_gc(val),
         });
         let buckets = self.buckets.as_mut_slice();
         let mask = buckets.len() - 1;
@@ -436,7 +721,7 @@ impl LuaTable {
         let mut new_entries = Vec::with_capacity(self.live_hash + 8);
         let mut has_ints = false;
         for entry in self.entries.iter() {
-            if !entry.value.is_nil() {
+            if !entry.raw.is_nil() {
                 if matches!(entry.key, TableKey::Int(_)) {
                     has_ints = true;
                 }
@@ -453,13 +738,13 @@ impl LuaTable {
     /// Computes a Lua 5.4 border (`#t` / `rawlen`).
     pub(crate) fn raw_len(&self) -> usize {
         let alen = self.array.len();
-        if alen > 0 && self.array[alen - 1].is_nil() {
+        if alen > 0 && self.array.is_nil_at(alen - 1) {
             // Binary search for a border inside `array`
             let mut lo = 0usize;
             let mut hi = alen;
             while hi - lo > 1 {
                 let mid = lo + (hi - lo) / 2;
-                if self.array[mid - 1].is_nil() {
+                if self.array.is_nil_at(mid - 1) {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -531,16 +816,17 @@ impl LuaTable {
 
         if let Some(arr_idx) = start_arr {
             for idx in arr_idx..self.array.len() {
-                if !self.array[idx].is_nil() {
-                    return Ok(Some((GcValue::Int((idx + 1) as i64), self.array[idx])));
+                let v = self.array.get(idx);
+                if !v.is_nil() {
+                    return Ok(Some((GcValue::Int((idx + 1) as i64), v)));
                 }
             }
         }
 
         for idx in start_hash..self.entries.len() {
             let e = self.entries[idx];
-            if !e.value.is_nil() {
-                return Ok(Some((e.key.to_gc(), e.value)));
+            if !e.raw.is_nil() {
+                return Ok(Some((e.key.to_gc(), e.value())));
             }
         }
 
@@ -1100,7 +1386,7 @@ impl GcHeap {
             free_userdata: Vec::new(),
             memory_bytes: 0,
             memory_limit: None,
-            gc_threshold: 256 * 1024,
+            gc_threshold: 512 * 1024,
             gc_paused: false,
             host_roots: RootRegistry::new(),
         }
@@ -1519,19 +1805,21 @@ impl GcHeap {
                                 weak_tables.push((id, weak_k, weak_v));
                             }
                             if !weak_v {
-                                for &v in slot.data.array.iter() {
-                                    if !v.is_nil() {
-                                        worklist.push(v);
+                                if let TableArray::Mixed(ref arr) = slot.data.array {
+                                    for &v in arr.iter() {
+                                        if !v.is_nil() {
+                                            worklist.push(v);
+                                        }
                                     }
                                 }
                             }
                             for e in slot.data.entries.iter() {
-                                if !e.value.is_nil() {
+                                if !e.raw.is_nil() {
                                     if !weak_k {
                                         worklist.push(e.key.to_gc());
                                     }
                                     if !weak_v && !weak_k {
-                                        worklist.push(e.value);
+                                        worklist.push(e.value());
                                     }
                                 }
                             }
@@ -1635,8 +1923,8 @@ impl GcHeap {
                             .data
                             .entries
                             .iter()
-                            .filter(|e| !e.value.is_nil())
-                            .map(|e| (e.key.to_gc(), e.value))
+                            .filter(|e| !e.raw.is_nil())
+                            .map(|e| (e.key.to_gc(), e.value()))
                             .collect(),
                         None => Vec::new(),
                     };
@@ -1659,16 +1947,18 @@ impl GcHeap {
             let mut dead_hash = Vec::new();
             if let Some(Some(slot)) = self.tables.get(tid) {
                 if weak_v {
-                    for (i, &v) in slot.data.array.iter().enumerate() {
-                        if !v.is_nil() && !self.is_alive_for_weak(v) {
-                            dead_arr.push(i);
+                    if let TableArray::Mixed(ref arr) = slot.data.array {
+                        for (i, &v) in arr.iter().enumerate() {
+                            if !v.is_nil() && !self.is_alive_for_weak(v) {
+                                dead_arr.push(i);
+                            }
                         }
                     }
                 }
                 for (i, e) in slot.data.entries.iter().enumerate() {
-                    if !e.value.is_nil() {
+                    if !e.raw.is_nil() {
                         let k_dead = weak_k && !self.is_alive_for_weak(e.key.to_gc());
-                        let v_dead = weak_v && !self.is_alive_for_weak(e.value);
+                        let v_dead = weak_v && !self.is_alive_for_weak(e.value());
                         if k_dead || v_dead {
                             dead_hash.push(i);
                         }
@@ -1677,10 +1967,10 @@ impl GcHeap {
             }
             if let Some(Some(slot)) = self.tables.get_mut(tid) {
                 for i in dead_arr {
-                    slot.data.array[i] = GcValue::Nil;
+                    slot.data.array.set_existing(i, GcValue::Nil);
                 }
                 for i in dead_hash {
-                    slot.data.entries[i].value = GcValue::Nil;
+                    slot.data.entries[i].raw = RawVal::nil();
                     if slot.data.live_hash > 0 {
                         slot.data.live_hash -= 1;
                     }
@@ -1763,8 +2053,8 @@ impl GcHeap {
             }
         }
 
-        // Adjust next GC threshold (2x live bytes, minimum 128 KB)
-        self.gc_threshold = (self.memory_bytes * 2).max(128 * 1024);
+        // Adjust next GC threshold (2x live bytes, minimum 512 KB)
+        self.gc_threshold = (self.memory_bytes * 2).max(512 * 1024);
         dead_host_fns
     }
 

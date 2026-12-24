@@ -128,6 +128,21 @@ pub(crate) struct FrameTarget {
     pub(crate) pcall_handler: Option<GcValue>,
 }
 
+#[cfg(feature = "jit")]
+pub(crate) type JitState = crate::jit::JitEngine;
+
+#[cfg(not(feature = "jit"))]
+pub(crate) struct JitState;
+
+#[cfg(not(feature = "jit"))]
+impl JitState {
+    pub(crate) fn new() -> JitState {
+        JitState
+    }
+
+    pub(crate) fn clear_concat_cache(&mut self) {}
+}
+
 /// Sandboxed Lua 5.4 virtual machine with Mark-Sweep GC, full standard library,
 /// generic host interop, and stackful coroutines.
 pub struct Lua {
@@ -155,6 +170,7 @@ pub struct Lua {
     pub(crate) ipairs_aux_fn_id: Option<usize>,
     pub(crate) clock_anchor: ClockAnchor,
     pub(crate) field_cache: [FieldCache; 64],
+    pub(crate) jit: JitState,
 }
 
 /// Internal alias preserved for `stdlib` modules.
@@ -203,10 +219,74 @@ impl Lua {
                 version: 0,
                 entry_idx: 0,
             }; 64],
+            jit: JitState::new(),
         };
         vm.seed_rng(0x5EED_CAFE_1234_5678, 0x9E37_79B9_7F4A_7C15);
         stdlib::install_libs(&mut vm, enabled_libs)?;
         Ok(vm)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn is_jit_active(&self) -> bool {
+        self.jit.enabled && self.instruction_limit.is_none()
+    }
+
+    #[cfg(not(feature = "jit"))]
+    #[inline]
+    pub(crate) fn is_jit_active(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "jit")]
+    fn try_jit_closure_call(&mut self, func_id: usize, args: &[GcValue]) -> Option<NativeOutcome> {
+        if !self.is_jit_active() {
+            return None;
+        }
+        let (proto, upvalues) = {
+            let c = self.heap.get_closure(func_id);
+            if c.proto.jit_blacklisted.get() {
+                return None;
+            }
+            (Rc::clone(&c.proto), Rc::clone(&c.upvalues))
+        };
+        crate::jit::try_call_jit(self, func_id, &proto, &upvalues, args).map(|res| match res {
+            crate::jit::JitCallResult::Return0 => NativeOutcome::Return0,
+            crate::jit::JitCallResult::Return1(v) => NativeOutcome::Return1(v),
+        })
+    }
+
+    #[cfg(feature = "jit")]
+    fn prune_jit_slots(&mut self) {
+        fn collect_proto_ids(p: &crate::bytecode::Proto, out: &mut std::collections::HashSet<u64>) {
+            out.insert(p.id);
+            for child in p.child_protos.iter() {
+                collect_proto_ids(child, out);
+            }
+        }
+        let mut live = std::collections::HashSet::new();
+        for slot in self.heap.funcs.iter() {
+            if let Some(fslot) = slot {
+                if let LuaFunc::Closure(c) = &fslot.data {
+                    collect_proto_ids(&c.proto, &mut live);
+                }
+            }
+        }
+        self.jit.prune_dead_protos(&live);
+    }
+
+    #[cfg(not(feature = "jit"))]
+    #[inline]
+    fn prune_jit_slots(&mut self) {}
+
+    #[cfg(not(feature = "jit"))]
+    #[inline]
+    fn try_jit_closure_call(
+        &mut self,
+        _func_id: usize,
+        _args: &[GcValue],
+    ) -> Option<NativeOutcome> {
+        None
     }
 
     pub(crate) fn seed_rng(&mut self, s1: u64, s2: u64) {
@@ -301,10 +381,12 @@ impl Lua {
         for hid in dead_hosts {
             self.host_fns.remove(&hid);
         }
-        // Invalidate inline field cache after GC in case table slots were swept and reused.
+        // Invalidate inline field cache and JIT caches after GC in case slots were swept/reused.
         for ce in self.field_cache.iter_mut() {
             ce.tbl_id = u32::MAX;
         }
+        self.jit.clear_concat_cache();
+        self.prune_jit_slots();
     }
 
     pub(crate) fn maybe_gc(&mut self) {
@@ -458,6 +540,15 @@ impl Lua {
                 }
                 NativeOutcome::PushedFrame => unreachable!(),
             }
+        }
+
+        // Lua closure: try native JIT first when enabled, then fall back to bytecode frame.
+        if let Some(res) = self.try_jit_closure_call(func_id, &actual_args) {
+            return Ok(match res {
+                NativeOutcome::Return0 => Vec::new(),
+                NativeOutcome::Return1(v) => vec![v],
+                _ => unreachable!(),
+            });
         }
 
         // Lua closure: push a boundary frame on current thread and run until it returns
@@ -988,6 +1079,7 @@ impl Lua {
                 gc_countdown
             };
 
+            let jit_active = self.is_jit_active();
             let (ran, slow_pc) = {
                 let heap = &mut self.heap;
                 let tables = heap.tables.as_mut_slice();
@@ -1026,6 +1118,7 @@ impl Lua {
                     tid,
                     target_depth,
                     no_open_or_tbc: th.open_upvalues.is_empty() && th.tbc_slots.is_empty(),
+                    jit_active,
                     ran: 0,
                     slow_pc: None,
                 };
@@ -1096,8 +1189,8 @@ impl Lua {
                             if i >= 1 {
                                 let ui = i as usize;
                                 let tbl = self.heap.get_table_mut(tbl_id);
-                                if ui <= tbl.array.len() && !tbl.array[ui - 1].is_nil() {
-                                    tbl.array[ui - 1] = v;
+                                if ui <= tbl.array.len() && !tbl.array.is_nil_at(ui - 1) {
+                                    tbl.array.set_existing(ui - 1, v);
                                     continue;
                                 }
                                 if ui == tbl.array.len() + 1
@@ -1105,9 +1198,9 @@ impl Lua {
                                     && !v.is_nil()
                                     && !tbl.has_hash_ints
                                 {
-                                    let old_cap = tbl.array.capacity();
+                                    let old_cap = tbl.array.capacity_bytes();
                                     tbl.array.push(v);
-                                    if tbl.array.capacity() != old_cap {
+                                    if tbl.array.capacity_bytes() != old_cap {
                                         self.heap
                                             .update_table_memory(tbl_id)
                                             .map_err(VmError::from_lua_error)?;
@@ -1140,7 +1233,7 @@ impl Lua {
                     if let (GcValue::Table(tbl_id), GcValue::Str(sid)) = (t, k) {
                         let tbl = self.heap.get_table(tbl_id);
                         if let Some(idx) = tbl.find_entry_str(sid) {
-                            let val = tbl.entries.as_slice()[idx].value;
+                            let val = tbl.entries.as_slice()[idx].value();
                             self.field_cache[(tbl_id ^ sid) & 63] = FieldCache {
                                 tbl_id: tbl_id as u32,
                                 sid: sid as u32,
@@ -1181,7 +1274,7 @@ impl Lua {
                     if let (GcValue::Table(tbl_id), GcValue::Str(sid)) = (env, k) {
                         let tbl = self.heap.get_table(tbl_id);
                         if let Some(idx) = tbl.find_entry_str(sid) {
-                            let val = tbl.entries.as_slice()[idx].value;
+                            let val = tbl.entries.as_slice()[idx].value();
                             self.field_cache[(tbl_id ^ sid) & 63] = FieldCache {
                                 tbl_id: tbl_id as u32,
                                 sid: sid as u32,
@@ -1594,6 +1687,27 @@ impl Lua {
         };
         let actual_nargs = arg_end - arg_start;
 
+        // Zero-allocation fast path for <= 8-arg Lua closure JIT calls!
+        if self.is_jit_active() && actual_nargs <= 8 {
+            if let GcValue::Func(func_id) = callee_raw {
+                if let LuaFunc::Closure(c) = self.heap.get_func(func_id) {
+                    if !c.proto.jit_blacklisted.get() {
+                        let mut arg_buf = [GcValue::Nil; 8];
+                        {
+                            let th = self.heap.get_thread(tid);
+                            arg_buf[..actual_nargs]
+                                .copy_from_slice(&th.stack[arg_start..arg_start + actual_nargs]);
+                        }
+                        if let Some(outcome) =
+                            self.try_jit_closure_call(func_id, &arg_buf[..actual_nargs])
+                        {
+                            return self.finish_native_outcome(req, outcome);
+                        }
+                    }
+                }
+            }
+        }
+
         // Zero-allocation fast path for common non-tail, <=8-arg built-in calls without upvalues!
         if !is_tail && actual_nargs <= 8 {
             if let GcValue::Func(func_id) = callee_raw {
@@ -1684,7 +1798,7 @@ impl Lua {
         if kind_tag == 0 {
             if is_tail {
                 let caller = *self.heap.get_thread(tid).top_frame();
-                if !caller.is_boundary() && !caller.has_pcall() {
+                if !caller.has_pcall() {
                     self.close_upvalues_and_tbc(tid, caller.base as usize, None)?;
                     self.heap.get_thread_mut(tid).pop_frame();
                     self.push_closure_frame(
@@ -1694,7 +1808,7 @@ impl Lua {
                         FrameTarget {
                             ret_dst: caller.ret_dst as usize,
                             expected_rets: caller.expected_rets,
-                            is_boundary: false,
+                            is_boundary: caller.is_boundary(),
                             pcall_handler: None,
                         },
                     )?;
@@ -3000,8 +3114,22 @@ struct FastLoopEnv<'a> {
     tid: usize,
     target_depth: usize,
     no_open_or_tbc: bool,
+    jit_active: bool,
     ran: u32,
     slow_pc: Option<usize>,
+}
+
+#[cfg(feature = "jit")]
+#[inline]
+fn should_jit_exit(env: &FastLoopEnv<'_>, proto: &crate::bytecode::Proto) -> bool {
+    env.jit_active && !proto.jit_blacklisted.get()
+}
+
+#[cfg(not(feature = "jit"))]
+#[inline]
+fn should_jit_exit(env: &FastLoopEnv<'_>, _proto: &crate::bytecode::Proto) -> bool {
+    let _ = env.jit_active;
+    false
 }
 
 /// True zero-`bl` leaf fast-path VM dispatch loop operating purely on slices with minimal live
@@ -3120,7 +3248,7 @@ fn run_fast_loop(
                                     let tbl = &tslot.data;
                                     if ce.version == tbl.version {
                                         let fast_v =
-                                            tbl.entries.as_slice()[ce.entry_idx as usize].value;
+                                            tbl.entries.as_slice()[ce.entry_idx as usize].value();
                                         if !matches!(fast_v, GcValue::Nil)
                                             || matches!(tbl.metatable, None)
                                         {
@@ -3149,6 +3277,9 @@ fn run_fast_loop(
                         if let GcValue::Func(fid) = stack[func_slot] {
                             if let Some(fslot) = &env.funcs[fid] {
                                 if let LuaFunc::Closure(c) = &fslot.data {
+                                    if should_jit_exit(env, &c.proto) {
+                                        break Some(pc - 1);
+                                    }
                                     let new_base = func_slot + 1;
                                     let actual_nargs = nargs as usize;
                                     let nparams = c.proto.num_params as usize;
@@ -3315,9 +3446,8 @@ fn run_fast_loop(
                             let tbl = &tslot.data;
                             match k {
                                 GcValue::Int(i) => {
-                                    let arr = tbl.array.as_slice();
-                                    if i >= 1 && (i as usize) <= arr.len() {
-                                        let fast_v = arr[(i - 1) as usize];
+                                    if i >= 1 && (i as usize) <= tbl.array.len() {
+                                        let fast_v = tbl.array.get((i - 1) as usize);
                                         if !matches!(fast_v, GcValue::Nil)
                                             || matches!(tbl.metatable, None)
                                         {
@@ -3343,7 +3473,7 @@ fn run_fast_loop(
                                             }
                                             let e = entries[idx as usize];
                                             if matches!(e.key, TableKey::Str(ksid) if ksid == sid) {
-                                                fast_v = e.value;
+                                                fast_v = e.value();
                                                 break;
                                             }
                                             slot = (slot + 1) & mask;
@@ -3379,9 +3509,8 @@ fn run_fast_loop(
                             if let GcValue::Int(i) = k {
                                 if i >= 1 {
                                     let ui = i as usize;
-                                    let arr = tbl.array.as_mut_slice();
-                                    if ui <= arr.len() && !matches!(arr[ui - 1], GcValue::Nil) {
-                                        arr[ui - 1] = v;
+                                    if ui <= tbl.array.len() && !tbl.array.is_nil_at(ui - 1) {
+                                        tbl.array.set_existing(ui - 1, v);
                                         continue;
                                     }
                                 }
@@ -3405,11 +3534,8 @@ fn run_fast_loop(
                                                 entries[idx as usize].key,
                                                 TableKey::Str(ksid) if ksid == sid
                                             ) {
-                                                if !matches!(
-                                                    entries[idx as usize].value,
-                                                    GcValue::Nil
-                                                ) {
-                                                    entries[idx as usize].value = v;
+                                                if !entries[idx as usize].raw.is_nil() {
+                                                    entries[idx as usize].set_value(v);
                                                     updated = true;
                                                 }
                                                 break;
@@ -3571,7 +3697,7 @@ fn run_fast_loop(
                                     let tbl = &tslot.data;
                                     if ce.version == tbl.version {
                                         let fast_v =
-                                            tbl.entries.as_slice()[ce.entry_idx as usize].value;
+                                            tbl.entries.as_slice()[ce.entry_idx as usize].value();
                                         if !matches!(fast_v, GcValue::Nil)
                                             || matches!(tbl.metatable, None)
                                         {
@@ -3798,6 +3924,9 @@ fn run_fast_loop(
                         if let GcValue::Func(fid) = stack[func_slot] {
                             if let Some(fslot) = &env.funcs[fid] {
                                 if let LuaFunc::Closure(c) = &fslot.data {
+                                    if should_jit_exit(env, &c.proto) {
+                                        break Some(pc - 1);
+                                    }
                                     let arg_start = func_slot + 1;
                                     let actual_nargs = nargs as usize;
                                     let nparams = c.proto.num_params as usize;

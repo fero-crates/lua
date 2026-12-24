@@ -1,0 +1,576 @@
+//! JIT runtime context (`JitCtx`), inline array sync descriptors (`ArrSlot`),
+//! and `extern "C"` host helpers called from compiled native Lua code.
+
+use crate::{
+    value::{
+        GcValue, LuaFunc, TAG_FLOAT, TAG_INT, TableArray, Upvalue, float_le_int, float_lt_int,
+        int_eq_float, int_le_float, int_lt_float,
+    },
+    vm::Lua,
+};
+
+/// Byte offsets into [`JitCtx`] used by native JIT code.
+pub(crate) const CTX_OFF_ARGS_PTR: i64 = 8;
+pub(crate) const CTX_OFF_DEOPT_PC: i64 = 16;
+pub(crate) const CTX_OFF_RET_COUNT: i64 = 24;
+pub(crate) const CTX_OFF_RET_TAG: i64 = 32;
+pub(crate) const CTX_OFF_RET_BITS: i64 = 40;
+pub(crate) const CTX_OFF_INIT_DEPTH: i64 = 64;
+
+/// Byte offsets into [`ArrSlot`] (32 bytes on stack).
+pub(crate) const ARR_OFF_PTR: i64 = 8;
+pub(crate) const ARR_OFF_LEN: i64 = 16;
+pub(crate) const ARR_OFF_CAP: i64 = 24;
+
+/// `#[repr(C)]` execution context passed as the first argument to every
+/// JIT-compiled Lua function.
+#[repr(C)]
+pub(crate) struct JitCtx {
+    pub(crate) vm: usize,
+    pub(crate) args_ptr: usize,
+    pub(crate) deopt_pc: i64,
+    pub(crate) ret_count: i64,
+    pub(crate) ret_tag: u64,
+    pub(crate) ret_bits: u64,
+    pub(crate) env_tbl_id: u64,
+    pub(crate) self_fid: u64,
+    pub(crate) init_depth: i64,
+}
+
+/// `#[repr(C)]` descriptor for an unboxed homogeneous table array bound inside
+/// a JIT-compiled function frame.
+#[repr(C)]
+pub(crate) struct ArrSlot {
+    pub(crate) tbl_id: usize,
+    pub(crate) ptr: usize,
+    pub(crate) len: usize,
+    pub(crate) cap: usize,
+}
+
+#[inline]
+unsafe fn ctx_vm<'a>(ctx: *mut JitCtx) -> &'a mut Lua {
+    unsafe { &mut *((*ctx).vm as *mut Lua) }
+}
+
+/// Allocates a new empty Lua table, returning its `tbl_id` or `-1` on memory limit error.
+pub(crate) extern "C" fn jit_new_table(ctx: *mut JitCtx, arr_hint: i64, hash_hint: i64) -> i64 {
+    let vm = unsafe { ctx_vm(ctx) };
+    vm.heap
+        .alloc_table(arr_hint.max(0) as usize, hash_hint.max(0) as usize)
+        .map_or(-1, |id| id as i64)
+}
+
+/// Binds a table's dense `i64` array buffer into `slot`.
+///
+/// If the table is currently `Empty`, initializes it as `Ints` with capacity 16.
+/// Returns `1` on success, `0` if the table has a metatable, integer hash keys,
+/// or a non-`Ints` array (causing caller to deopt cleanly).
+pub(crate) extern "C" fn jit_arr_bind_i64(
+    ctx: *mut JitCtx,
+    tbl_id: usize,
+    slot: *mut ArrSlot,
+) -> i64 {
+    let vm = unsafe { ctx_vm(ctx) };
+    let tbl = vm.heap.get_table_mut(tbl_id);
+    if tbl.metatable.is_some() || tbl.has_hash_ints {
+        return 0;
+    }
+    if matches!(tbl.array, TableArray::Empty) {
+        tbl.array = TableArray::Ints(Vec::with_capacity(16));
+    }
+    match &mut tbl.array {
+        TableArray::Ints(v) => {
+            unsafe {
+                (*slot).tbl_id = tbl_id;
+                (*slot).ptr = v.as_mut_ptr() as usize;
+                (*slot).len = v.len();
+                (*slot).cap = v.capacity();
+            }
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Binds a table's dense `f64` array buffer into `slot`.
+pub(crate) extern "C" fn jit_arr_bind_f64(
+    ctx: *mut JitCtx,
+    tbl_id: usize,
+    slot: *mut ArrSlot,
+) -> i64 {
+    let vm = unsafe { ctx_vm(ctx) };
+    let tbl = vm.heap.get_table_mut(tbl_id);
+    if tbl.metatable.is_some() || tbl.has_hash_ints {
+        return 0;
+    }
+    if matches!(tbl.array, TableArray::Empty) {
+        tbl.array = TableArray::Floats(Vec::with_capacity(16));
+    }
+    match &mut tbl.array {
+        TableArray::Floats(v) => {
+            unsafe {
+                (*slot).tbl_id = tbl_id;
+                (*slot).ptr = v.as_mut_ptr() as usize;
+                (*slot).len = v.len();
+                (*slot).cap = v.capacity();
+            }
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Grows a bound `Ints` array to hold at least `min_cap` elements and updates `slot`.
+/// Checks `memory_limit` *before* reserving to prevent sandbox bypass.
+/// Returns `1` on success, `0` on memory limit or mismatch.
+pub(crate) extern "C" fn jit_arr_grow_i64(
+    ctx: *mut JitCtx,
+    slot: *mut ArrSlot,
+    min_cap: usize,
+) -> i64 {
+    let vm = unsafe { ctx_vm(ctx) };
+    let (tbl_id, cur_len) = unsafe { ((*slot).tbl_id, (*slot).len) };
+    let add_elems = {
+        let tbl = vm.heap.get_table(tbl_id);
+        match &tbl.array {
+            TableArray::Ints(v) => {
+                let need = min_cap.saturating_sub(cur_len);
+                need.max(v.capacity().max(16))
+            }
+            _ => return 0,
+        }
+    };
+    if vm.heap.check_memory(add_elems.saturating_mul(8)).is_err() {
+        return 0;
+    }
+    {
+        let tbl = vm.heap.get_table_mut(tbl_id);
+        match &mut tbl.array {
+            TableArray::Ints(v) => {
+                unsafe {
+                    v.set_len(cur_len);
+                }
+                v.reserve(add_elems);
+                unsafe {
+                    (*slot).ptr = v.as_mut_ptr() as usize;
+                    (*slot).cap = v.capacity();
+                }
+            }
+            _ => return 0,
+        }
+    }
+    if vm.heap.update_table_memory(tbl_id).is_err() {
+        return 0;
+    }
+    1
+}
+
+/// Grows a bound `Floats` array to hold at least `min_cap` elements and updates `slot`.
+/// Checks `memory_limit` *before* reserving to prevent sandbox bypass.
+pub(crate) extern "C" fn jit_arr_grow_f64(
+    ctx: *mut JitCtx,
+    slot: *mut ArrSlot,
+    min_cap: usize,
+) -> i64 {
+    let vm = unsafe { ctx_vm(ctx) };
+    let (tbl_id, cur_len) = unsafe { ((*slot).tbl_id, (*slot).len) };
+    let add_elems = {
+        let tbl = vm.heap.get_table(tbl_id);
+        match &tbl.array {
+            TableArray::Floats(v) => {
+                let need = min_cap.saturating_sub(cur_len);
+                need.max(v.capacity().max(16))
+            }
+            _ => return 0,
+        }
+    };
+    if vm.heap.check_memory(add_elems.saturating_mul(8)).is_err() {
+        return 0;
+    }
+    {
+        let tbl = vm.heap.get_table_mut(tbl_id);
+        match &mut tbl.array {
+            TableArray::Floats(v) => {
+                unsafe {
+                    v.set_len(cur_len);
+                }
+                v.reserve(add_elems);
+                unsafe {
+                    (*slot).ptr = v.as_mut_ptr() as usize;
+                    (*slot).cap = v.capacity();
+                }
+            }
+            _ => return 0,
+        }
+    }
+    if vm.heap.update_table_memory(tbl_id).is_err() {
+        return 0;
+    }
+    1
+}
+
+/// Commits the JIT-maintained `slot.len` back into the table's `Vec<i64>`.
+pub(crate) extern "C" fn jit_arr_sync_i64(ctx: *mut JitCtx, slot: *mut ArrSlot) {
+    let vm = unsafe { ctx_vm(ctx) };
+    let (tbl_id, new_len) = unsafe { ((*slot).tbl_id, (*slot).len) };
+    let tbl = vm.heap.get_table_mut(tbl_id);
+    if let TableArray::Ints(v) = &mut tbl.array {
+        if new_len <= v.capacity() {
+            unsafe {
+                v.set_len(new_len);
+            }
+        }
+    }
+}
+
+/// Commits the JIT-maintained `slot.len` back into the table's `Vec<f64>`.
+pub(crate) extern "C" fn jit_arr_sync_f64(ctx: *mut JitCtx, slot: *mut ArrSlot) {
+    let vm = unsafe { ctx_vm(ctx) };
+    let (tbl_id, new_len) = unsafe { ((*slot).tbl_id, (*slot).len) };
+    let tbl = vm.heap.get_table_mut(tbl_id);
+    if let TableArray::Floats(v) = &mut tbl.array {
+        if new_len <= v.capacity() {
+            unsafe {
+                v.set_len(new_len);
+            }
+        }
+    }
+}
+
+/// Resolves a string field in `tbl_id` (requiring no metatable and matching `expect_tag`)
+/// and returns a direct raw pointer to its `RawVal.bits` (`0` on miss/mismatch -> deopt).
+pub(crate) extern "C" fn jit_field_bind(
+    ctx: *mut JitCtx,
+    tbl_id: usize,
+    str_id: usize,
+    expect_tag: u64,
+) -> usize {
+    let vm = unsafe { ctx_vm(ctx) };
+    let tbl = vm.heap.get_table_mut(tbl_id);
+    if tbl.metatable.is_some() {
+        return 0;
+    }
+    let Some(idx) = tbl.find_entry_str(str_id) else {
+        return 0;
+    };
+    let entry = &mut tbl.entries.as_mut_slice()[idx];
+    if entry.raw.tag != expect_tag {
+        return 0;
+    }
+    (&mut entry.raw.bits as *mut u64) as usize
+}
+
+/// Verifies that `_ENV[key_sid]` still holds `GcValue::Func(ctx.self_fid)`.
+pub(crate) extern "C" fn jit_check_global_func(ctx: *mut JitCtx, key_sid: usize) -> i64 {
+    let vm = unsafe { ctx_vm(ctx) };
+    let (env_id, self_fid) = unsafe { ((*ctx).env_tbl_id as usize, (*ctx).self_fid as usize) };
+    if env_id == usize::MAX {
+        return 0;
+    }
+    let tbl = vm.heap.get_table(env_id);
+    if tbl.metatable.is_some() {
+        return 0;
+    }
+    match tbl.raw_get_str(key_sid) {
+        GcValue::Func(fid) if fid == self_fid => 1,
+        _ => 0,
+    }
+}
+
+/// Verifies that upvalue `upval_idx` of `ctx.self_fid` still holds `GcValue::Func(ctx.self_fid)`.
+pub(crate) extern "C" fn jit_check_upval_func(ctx: *mut JitCtx, upval_idx: usize) -> i64 {
+    let vm = unsafe { ctx_vm(ctx) };
+    let self_fid = unsafe { (*ctx).self_fid as usize };
+    let uv_id = match vm.heap.funcs.get(self_fid) {
+        Some(Some(slot)) => match &slot.data {
+            LuaFunc::Closure(c) => match c.upvalues.get(upval_idx) {
+                Some(&id) => id,
+                None => return 0,
+            },
+            _ => return 0,
+        },
+        _ => return 0,
+    };
+    let val = match &vm.heap.upvalues[uv_id] {
+        Some(slot) => match slot.data {
+            Upvalue::Closed(v) => v,
+            Upvalue::Open {
+                thread_id,
+                stack_idx,
+            } => vm.heap.get_thread(thread_id).stack[stack_idx],
+        },
+        None => return 0,
+    };
+    match val {
+        GcValue::Func(fid) if fid == self_fid => 1,
+        _ => 0,
+    }
+}
+
+/// Fast fused helper for `t[prefix .. idx] = val` where `prefix` is a short string
+/// constant and `idx` is an `i64`. Returns `1` on success, `0` on deopt/error.
+pub(crate) extern "C" fn jit_concat_str_int_set_i64(
+    ctx: *mut JitCtx,
+    tbl_id: usize,
+    prefix_sid: usize,
+    idx: i64,
+    val: i64,
+) -> i64 {
+    let vm = unsafe { ctx_vm(ctx) };
+    let cslot = (prefix_sid.wrapping_mul(0x9E37_79B9) ^ (idx as usize)) & 1023;
+    let ce = vm.jit.concat_cache[cslot];
+    let sid = if ce.sid != u32::MAX && ce.prefix_sid == prefix_sid as u32 && ce.idx == idx {
+        ce.sid as usize
+    } else {
+        let mut buf = [0u8; 48];
+        let total_len = format_prefix_int(vm, prefix_sid, idx, &mut buf);
+        if total_len == 0 {
+            return 0;
+        }
+        let Ok(new_sid) = vm.heap.alloc_bytes(&buf[..total_len]) else {
+            return 0;
+        };
+        vm.jit.concat_cache[cslot] = crate::jit::ConcatCacheEntry {
+            prefix_sid: prefix_sid as u32,
+            sid: new_sid as u32,
+            idx,
+        };
+        new_sid
+    };
+    let (old_ecap, old_bcap) = {
+        let tbl = vm.heap.get_table(tbl_id);
+        if tbl.metatable.is_some() {
+            return 0;
+        }
+        let bcap = tbl.buckets.capacity();
+        let ecap = tbl.entries.capacity();
+        if vm.heap.memory_limit.is_some()
+            && (tbl.buckets.is_empty() || (tbl.entries.len() + 1) * 4 >= bcap * 3)
+        {
+            let next_bcap = (bcap * 2).max(16);
+            let extra = next_bcap.saturating_mul(4) + (ecap.max(16)).saturating_mul(32);
+            if vm.heap.check_memory(extra).is_err() {
+                return 0;
+            }
+        }
+        (ecap, bcap)
+    };
+    let tbl = vm.heap.get_table_mut(tbl_id);
+    tbl.raw_set_str_i64(sid, val);
+    if (tbl.entries.capacity() != old_ecap || tbl.buckets.capacity() != old_bcap)
+        && vm.heap.update_table_memory(tbl_id).is_err()
+    {
+        return 0;
+    }
+    1
+}
+
+/// Fast fused helper for `t[prefix .. idx]` returning an `i64` into `*out_val`.
+/// Returns `1` on hit with `TAG_INT`, `0` on miss/type mismatch -> deopt.
+pub(crate) extern "C" fn jit_concat_str_int_get_i64(
+    ctx: *mut JitCtx,
+    tbl_id: usize,
+    prefix_sid: usize,
+    idx: i64,
+    out_val: *mut i64,
+) -> i64 {
+    let vm = unsafe { ctx_vm(ctx) };
+    let cslot = (prefix_sid.wrapping_mul(0x9E37_79B9) ^ (idx as usize)) & 1023;
+    let ce = vm.jit.concat_cache[cslot];
+    let sid = if ce.sid != u32::MAX && ce.prefix_sid == prefix_sid as u32 && ce.idx == idx {
+        ce.sid as usize
+    } else {
+        let mut buf = [0u8; 48];
+        let total_len = format_prefix_int(vm, prefix_sid, idx, &mut buf);
+        if total_len == 0 {
+            return 0;
+        }
+        let Some(found) = vm.heap.lookup_bytes(&buf[..total_len]) else {
+            return 0;
+        };
+        vm.jit.concat_cache[cslot] = crate::jit::ConcatCacheEntry {
+            prefix_sid: prefix_sid as u32,
+            sid: found as u32,
+            idx,
+        };
+        found
+    };
+    let tbl = vm.heap.get_table(tbl_id);
+    if tbl.metatable.is_some() {
+        return 0;
+    }
+    match tbl.raw_get_str(sid) {
+        GcValue::Int(v) => {
+            unsafe {
+                *out_val = v;
+            }
+            1
+        }
+        _ => 0,
+    }
+}
+
+#[inline]
+fn format_prefix_int(vm: &Lua, prefix_sid: usize, val: i64, buf: &mut [u8; 48]) -> usize {
+    let Some(ss) = &vm.heap.strings[prefix_sid] else {
+        return 0;
+    };
+    let prefix = ss.data.as_slice();
+    let plen = prefix.len();
+    if plen > 24 {
+        return 0;
+    }
+    let mut k = 0usize;
+    while k < plen {
+        buf[k] = prefix[k];
+        k += 1;
+    }
+    let mut n: u64 = if val < 0 {
+        buf[k] = b'-';
+        k += 1;
+        val.wrapping_neg() as u64
+    } else {
+        val as u64
+    };
+    if n == 0 {
+        buf[k] = b'0';
+        k += 1;
+    } else {
+        let mut rev = [0u8; 20];
+        let mut rlen = 0usize;
+        while n > 0 {
+            rev[rlen] = b'0' + ((n % 10) as u8);
+            n /= 10;
+            rlen += 1;
+        }
+        while rlen > 0 {
+            rlen -= 1;
+            buf[k] = rev[rlen];
+            k += 1;
+        }
+    }
+    k
+}
+
+/// Lua 5.4 floor integer division (`a // b`, caller guarantees `b != 0`;
+/// `(i64::MIN, -1)` wraps cleanly to `i64::MIN` per Lua 5.4 spec).
+pub(crate) extern "C" fn jit_idiv_i64(a: i64, b: i64) -> i64 {
+    let q = a.wrapping_div(b);
+    let r = a.wrapping_rem(b);
+    if r != 0 && ((a ^ b) < 0) {
+        q.wrapping_sub(1)
+    } else {
+        q
+    }
+}
+
+/// Lua 5.4 floor integer modulo (`a % b`, caller guarantees `b != 0`;
+/// `(i64::MIN, -1)` wraps cleanly to `0` per Lua 5.4 spec).
+pub(crate) extern "C" fn jit_mod_i64(a: i64, b: i64) -> i64 {
+    let r = a.wrapping_rem(b);
+    if r != 0 && ((r ^ b) < 0) {
+        r.wrapping_add(b)
+    } else {
+        r
+    }
+}
+
+/// Floating-point exponentiation (`a ^ b`).
+pub(crate) extern "C" fn jit_pow_f64(a: f64, b: f64) -> f64 {
+    a.powf(b)
+}
+
+/// Floating-point floor division (`math.floor(a / b)`).
+pub(crate) extern "C" fn jit_idiv_f64(a: f64, b: f64) -> f64 {
+    (a / b).floor()
+}
+
+/// Floating-point Lua modulo (`a - floor(a / b) * b`).
+pub(crate) extern "C" fn jit_mod_f64(a: f64, b: f64) -> f64 {
+    a - (a / b).floor() * b
+}
+
+/// Exact Lua 5.4 `int == float` comparison (preserves 64-bit integer precision > 2^53).
+pub(crate) extern "C" fn jit_int_eq_float(i: i64, f: f64) -> i64 {
+    int_eq_float(i, f) as i64
+}
+
+/// Exact Lua 5.4 `int < float` comparison.
+pub(crate) extern "C" fn jit_int_lt_float(i: i64, f: f64) -> i64 {
+    int_lt_float(i, f) as i64
+}
+
+/// Exact Lua 5.4 `float < int` comparison.
+pub(crate) extern "C" fn jit_float_lt_int(f: f64, i: i64) -> i64 {
+    float_lt_int(f, i) as i64
+}
+
+/// Exact Lua 5.4 `int <= float` comparison.
+pub(crate) extern "C" fn jit_int_le_float(i: i64, f: f64) -> i64 {
+    int_le_float(i, f) as i64
+}
+
+/// Exact Lua 5.4 `float <= int` comparison.
+pub(crate) extern "C" fn jit_float_le_int(f: f64, i: i64) -> i64 {
+    float_le_int(f, i) as i64
+}
+
+/// Registers all runtime helper symbols into a [`codegen::jit::JitModule`].
+pub(crate) fn register_helpers(jit: &mut codegen::jit::JitModule) {
+    jit.define_extern_fn("jit_new_table", jit_new_table as usize);
+    jit.define_extern_fn("jit_arr_bind_i64", jit_arr_bind_i64 as usize);
+    jit.define_extern_fn("jit_arr_bind_f64", jit_arr_bind_f64 as usize);
+    jit.define_extern_fn("jit_arr_grow_i64", jit_arr_grow_i64 as usize);
+    jit.define_extern_fn("jit_arr_grow_f64", jit_arr_grow_f64 as usize);
+    jit.define_extern_fn("jit_arr_sync_i64", jit_arr_sync_i64 as usize);
+    jit.define_extern_fn("jit_arr_sync_f64", jit_arr_sync_f64 as usize);
+    jit.define_extern_fn("jit_field_bind", jit_field_bind as usize);
+    jit.define_extern_fn("jit_check_global_func", jit_check_global_func as usize);
+    jit.define_extern_fn("jit_check_upval_func", jit_check_upval_func as usize);
+    jit.define_extern_fn(
+        "jit_concat_str_int_set_i64",
+        jit_concat_str_int_set_i64 as usize,
+    );
+    jit.define_extern_fn(
+        "jit_concat_str_int_get_i64",
+        jit_concat_str_int_get_i64 as usize,
+    );
+    jit.define_extern_fn("jit_idiv_i64", jit_idiv_i64 as usize);
+    jit.define_extern_fn("jit_mod_i64", jit_mod_i64 as usize);
+    jit.define_extern_fn("jit_pow_f64", jit_pow_f64 as usize);
+    jit.define_extern_fn("jit_idiv_f64", jit_idiv_f64 as usize);
+    jit.define_extern_fn("jit_mod_f64", jit_mod_f64 as usize);
+    jit.define_extern_fn("jit_int_eq_float", jit_int_eq_float as usize);
+    jit.define_extern_fn("jit_int_lt_float", jit_int_lt_float as usize);
+    jit.define_extern_fn("jit_float_lt_int", jit_float_lt_int as usize);
+    jit.define_extern_fn("jit_int_le_float", jit_int_le_float as usize);
+    jit.define_extern_fn("jit_float_le_int", jit_float_le_int as usize);
+}
+
+/// Helper to read a `RawVal` tag for a Lua `TableArray` kind.
+pub(crate) fn inspect_table_array_tag(vm: &Lua, tbl_id: usize) -> Option<u64> {
+    let tbl = vm.heap.get_table(tbl_id);
+    if tbl.metatable.is_some() || tbl.has_hash_ints {
+        return None;
+    }
+    match &tbl.array {
+        TableArray::Ints(_) => Some(TAG_INT),
+        TableArray::Floats(_) => Some(TAG_FLOAT),
+        _ => None,
+    }
+}
+
+/// Helper to inspect the runtime tag of a string field `sid` on `tbl_id`.
+pub(crate) fn inspect_table_field_tag(vm: &Lua, tbl_id: usize, sid: usize) -> Option<u64> {
+    let tbl = vm.heap.get_table(tbl_id);
+    if tbl.metatable.is_some() {
+        return None;
+    }
+    let idx = tbl.find_entry_str(sid)?;
+    let tag = tbl.entries[idx].raw.tag;
+    if tag == TAG_INT || tag == TAG_FLOAT {
+        Some(tag)
+    } else {
+        None
+    }
+}

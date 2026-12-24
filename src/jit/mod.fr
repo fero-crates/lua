@@ -1,0 +1,340 @@
+//! Optional native JIT compiler backend for the Lua 5.4 VM (`jit` feature),
+//! powered by [`codegen::jit::JitModule`].
+
+pub(crate) mod compiler;
+pub(crate) mod runtime;
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    bytecode::Proto,
+    jit::{
+        compiler::{CompiledSpecialization, SpecTy, compile_proto},
+        runtime::JitCtx,
+    },
+    value::{GcValue, RawVal, Upvalue},
+    vm::Lua,
+};
+
+/// Compilation threshold: number of calls before attempting JIT compilation.
+const HOT_CALL_THRESHOLD: u32 = 2;
+
+/// Maximum number of type specializations cached per Lua `Proto` (polymorphic inline cache).
+const MAX_SPECS_PER_PROTO: usize = 4;
+
+/// Upper bound on distinct compiled `Proto`s cached per `Lua` VM to bound executable memory.
+const MAX_COMPILED_PROTOS: usize = 512;
+
+/// Summary statistics for the Lua JIT engine (returned by [`Lua::jit_stats`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct JitStats {
+    /// Total number of Lua function specializations compiled to native machine code.
+    pub compiled_functions: usize,
+    /// Total number of functions skipped because they use interpreter-only features.
+    pub skipped_functions: usize,
+    /// Total number of JIT invocations executed natively.
+    pub jit_calls: u64,
+    /// Total number of runtime deoptimizations that fell back cleanly to the interpreter.
+    pub deopts: u64,
+}
+
+/// Zero-allocation return value from a JIT-compiled Lua function.
+pub(crate) enum JitCallResult {
+    Return0,
+    Return1(GcValue),
+}
+
+enum ProtoJitSlot {
+    Cold(u32),
+    Compiled(Vec<CompiledSpecialization>),
+    Blacklisted,
+}
+
+/// Direct-mapped cache entry mapping `(prefix_sid, int_idx)` -> interned string ID `sid`.
+/// Invalidated automatically whenever GC runs.
+#[derive(Copy, Clone)]
+pub(crate) struct ConcatCacheEntry {
+    pub(crate) prefix_sid: u32,
+    pub(crate) sid: u32,
+    pub(crate) idx: i64,
+}
+
+/// Per-[`Lua`] JIT compilation cache and statistics.
+pub(crate) struct JitEngine {
+    pub(crate) enabled: bool,
+    slots: HashMap<u64, ProtoJitSlot>,
+    pub(crate) stats: JitStats,
+    /// Reusable flat `RawVal` buffer for passing parameters into JIT entry points.
+    arg_buf: Vec<RawVal>,
+    /// 1024-entry direct-mapped cache for fused `prefix .. int` string keys.
+    pub(crate) concat_cache: Vec<ConcatCacheEntry>,
+}
+
+impl JitEngine {
+    pub(crate) fn new() -> JitEngine {
+        JitEngine {
+            enabled: true,
+            slots: HashMap::new(),
+            stats: JitStats::default(),
+            arg_buf: vec![RawVal::nil(); 64],
+            concat_cache: vec![
+                ConcatCacheEntry {
+                    prefix_sid: u32::MAX,
+                    sid: u32::MAX,
+                    idx: 0,
+                };
+                1024
+            ],
+        }
+    }
+
+    pub(crate) fn clear_concat_cache(&mut self) {
+        for e in self.concat_cache.iter_mut() {
+            e.sid = u32::MAX;
+        }
+    }
+
+    /// Removes JIT cache slots for `Proto`s no longer referenced by any live Lua closure,
+    /// reclaiming their native executable pages (`JitCode`).
+    pub(crate) fn prune_dead_protos(&mut self, live_proto_ids: &HashSet<u64>) {
+        if self.slots.is_empty() {
+            return;
+        }
+        self.slots.retain(|id, _| live_proto_ids.contains(id));
+    }
+}
+
+/// Attempts to invoke `func_id` via JIT (or compile it once hot).
+///
+/// Returns `Some(result)` when the JIT executed the function to completion,
+/// or `None` when the interpreter should execute it normally (cold, blacklisted,
+/// sandbox instruction limit active, or runtime deopt).
+pub(crate) fn try_call_jit(
+    vm: &mut Lua,
+    func_id: usize,
+    proto: &Proto,
+    upvalues: &[usize],
+    args: &[GcValue],
+) -> Option<JitCallResult> {
+    if !vm.jit.enabled || vm.instruction_limit.is_some() || proto.jit_blacklisted.get() {
+        return None;
+    }
+
+    let key = proto.id;
+    let nparams = proto.num_params as usize;
+
+    // Fast path: check if already compiled (polymorphic spec lookup) or blacklisted.
+    let mut need_compile = false;
+    let mut append_poly = false;
+    let mut entry_ptr: usize = 0;
+
+    match vm.jit.slots.get_mut(&key) {
+        Some(ProtoJitSlot::Blacklisted) => {
+            if proto.upvalues.len() <= 1 {
+                proto.jit_blacklisted.set(true);
+            }
+            return None;
+        }
+        Some(ProtoJitSlot::Compiled(specs)) => {
+            let mut matched = false;
+            for spec in specs.iter() {
+                if args_match_spec(&vm.heap, args, &spec.param_types) {
+                    entry_ptr = spec.entry_ptr;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                if specs.len() < MAX_SPECS_PER_PROTO {
+                    need_compile = true;
+                    append_poly = true;
+                } else {
+                    vm.jit.stats.deopts += 1;
+                    return None;
+                }
+            }
+        }
+        Some(ProtoJitSlot::Cold(hits)) => {
+            *hits += 1;
+            if *hits >= HOT_CALL_THRESHOLD {
+                need_compile = true;
+            } else {
+                return None;
+            }
+        }
+        None => {
+            // If function contains a loop (`ForLoop`/`ForLoopStep1`/`Jump` backwards),
+            // compile immediately on the very first call so even single-shot hot loops fly!
+            if proto_has_loop(proto) {
+                need_compile = true;
+            } else {
+                vm.jit.slots.insert(key, ProtoJitSlot::Cold(1));
+                return None;
+            }
+        }
+    }
+
+    if need_compile {
+        if !append_poly && vm.jit.slots.len() >= MAX_COMPILED_PROTOS {
+            return None;
+        }
+        match compile_proto(vm, func_id, proto, upvalues, args) {
+            Some(spec) => {
+                entry_ptr = spec.entry_ptr;
+                vm.jit.stats.compiled_functions += 1;
+                if append_poly {
+                    if let Some(ProtoJitSlot::Compiled(specs)) = vm.jit.slots.get_mut(&key) {
+                        specs.push(spec);
+                    }
+                } else {
+                    vm.jit.slots.insert(key, ProtoJitSlot::Compiled(vec![spec]));
+                }
+            }
+            None => {
+                if append_poly {
+                    // Existing specializations remain valid; just fall back for this call's types.
+                    vm.jit.stats.deopts += 1;
+                    return None;
+                }
+                vm.jit.stats.skipped_functions += 1;
+                vm.jit.slots.insert(key, ProtoJitSlot::Blacklisted);
+                if proto.upvalues.len() <= 1 {
+                    proto.jit_blacklisted.set(true);
+                }
+                return None;
+            }
+        }
+    }
+
+    // Prepare flat parameter buffer and `JitCtx`.
+    let env_tbl_id = resolve_env_table_id(vm, upvalues);
+    let init_depth = vm.heap.get_thread(vm.current_thread).frame_len as i64;
+    let buf_ptr = {
+        if vm.jit.arg_buf.len() < nparams.max(8) {
+            vm.jit.arg_buf.resize(nparams.max(8), RawVal::nil());
+        }
+        let buf = vm.jit.arg_buf.as_mut_slice();
+        for i in 0..nparams {
+            let v = if i < args.len() {
+                args[i]
+            } else {
+                GcValue::Nil
+            };
+            buf[i] = RawVal::from_gc(v);
+        }
+        buf.as_mut_ptr() as usize
+    };
+
+    let mut ctx = JitCtx {
+        vm: (vm as *mut Lua) as usize,
+        args_ptr: buf_ptr,
+        deopt_pc: -1,
+        ret_count: 0,
+        ret_tag: 0,
+        ret_bits: 0,
+        env_tbl_id,
+        self_fid: func_id as u64,
+        init_depth,
+    };
+
+    vm.jit.stats.jit_calls += 1;
+    let entry_fn: extern "C" fn(*mut JitCtx) -> i64 = unsafe { std::mem::transmute(entry_ptr) };
+    let status = entry_fn(&mut ctx as *mut JitCtx);
+
+    if status != 0 {
+        vm.jit.stats.deopts += 1;
+        return None;
+    }
+
+    if ctx.ret_count <= 0 {
+        vm.maybe_gc();
+        Some(JitCallResult::Return0)
+    } else {
+        let rv = RawVal {
+            tag: ctx.ret_tag,
+            bits: ctx.ret_bits,
+        }
+        .to_gc();
+        // Run incremental GC safely when the return value is a non-GC scalar so
+        // repeated allocating JIT calls (e.g. `sieve`, `table_ops`) never bloat the heap.
+        if matches!(
+            rv,
+            GcValue::Nil | GcValue::Bool(_) | GcValue::Int(_) | GcValue::Float(_)
+        ) {
+            vm.maybe_gc();
+        }
+        Some(JitCallResult::Return1(rv))
+    }
+}
+
+fn proto_has_loop(proto: &Proto) -> bool {
+    for (pc, op) in proto.code.iter().enumerate() {
+        match *op {
+            crate::bytecode::Op::ForLoop { .. } | crate::bytecode::Op::ForLoopStep1 { .. } => {
+                return true;
+            }
+            crate::bytecode::Op::Jump { target } if (target as usize) <= pc => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn resolve_env_table_id(vm: &Lua, upvalues: &[usize]) -> u64 {
+    let Some(&uv_id) = upvalues.first() else {
+        return u64::MAX;
+    };
+    let Some(Some(slot)) = vm.heap.upvalues.get(uv_id) else {
+        return u64::MAX;
+    };
+    let val = match slot.data {
+        Upvalue::Closed(v) => v,
+        Upvalue::Open {
+            thread_id,
+            stack_idx,
+        } => vm.heap.get_thread(thread_id).stack[stack_idx],
+    };
+    match val {
+        GcValue::Table(tid) => tid as u64,
+        _ => u64::MAX,
+    }
+}
+
+fn args_match_spec(heap: &crate::value::GcHeap, args: &[GcValue], param_types: &[SpecTy]) -> bool {
+    for (i, &st) in param_types.iter().enumerate() {
+        let v = if i < args.len() {
+            args[i]
+        } else {
+            GcValue::Nil
+        };
+        let ok = match (st, v) {
+            (SpecTy::Int, GcValue::Int(_)) => true,
+            (SpecTy::Float, GcValue::Float(_)) => true,
+            (SpecTy::Bool, GcValue::Bool(_)) => true,
+            (SpecTy::FieldTable(_), GcValue::Table(_)) => true,
+            (SpecTy::IntTable, GcValue::Table(tid)) => {
+                let tbl = heap.get_table(tid);
+                tbl.metatable.is_none()
+                    && matches!(
+                        tbl.array,
+                        crate::value::TableArray::Empty | crate::value::TableArray::Ints(_)
+                    )
+            }
+            (SpecTy::FloatTable, GcValue::Table(tid)) => {
+                let tbl = heap.get_table(tid);
+                tbl.metatable.is_none()
+                    && matches!(
+                        tbl.array,
+                        crate::value::TableArray::Empty | crate::value::TableArray::Floats(_)
+                    )
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}

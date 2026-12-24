@@ -17,6 +17,9 @@
 //!   process, and shell access), supports instruction budgets ([`Lua::set_instruction_limit`]),
 //!   memory budgets ([`Lua::set_memory_limit`]), custom `print` sinks, and virtual modules for
 //!   `require`.
+//! - **Optional `jit` feature**: enable `features = ["jit"]` for a type-specialized native SSA JIT
+//!   compiler backed by `codegen`, with automatic deoptimization to the bytecode interpreter,
+//!   [`Lua::set_jit_enabled`], [`Lua::is_jit_enabled`], and [`Lua::jit_stats`].
 //! - **Optional `serde` feature**: enable `features = ["serde"]` for [`Lua::to_value`] and
 //!   [`Lua::from_value`] to convert any `Serialize` / `DeserializeOwned` type directly to and from
 //!   Lua tables.
@@ -54,6 +57,8 @@ mod bytecode;
 mod compiler;
 mod conversion;
 mod error;
+#[cfg(feature = "jit")]
+mod jit;
 mod lexer;
 mod parser;
 mod pattern;
@@ -66,6 +71,8 @@ mod vm;
 
 use std::{cell::RefCell, fmt, ops::BitOr, rc::Rc};
 
+#[cfg(feature = "jit")]
+pub use crate::jit::JitStats;
 pub use crate::{
     conversion::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti, LuaBytes, MultiValue, Variadic},
     error::{LuaError, LuaResult},
@@ -79,6 +86,8 @@ use crate::{
 
 /// Curated imports for working with the Lua 5.4 VM.
 pub mod prelude {
+    #[cfg(feature = "jit")]
+    pub use crate::JitStats;
     pub use crate::{
         AnyUserData, FromLua, FromLuaMulti, Function, IntoLua, IntoLuaMulti, Lua, LuaBytes,
         LuaError, LuaResult, MultiValue, StdLib, Table, Thread, UserData, UserDataMethods, Value,
@@ -235,14 +244,15 @@ impl Table {
         let raw_pairs: Vec<(Value, Value)> = {
             let tbl = lua.heap.get_table(self.id());
             let mut items = Vec::with_capacity(tbl.array.len() + tbl.live_hash);
-            for (i, &v) in tbl.array.iter().enumerate() {
+            for i in 0..tbl.array.len() {
+                let v = tbl.array.get(i);
                 if !v.is_nil() {
                     items.push((Value::Int((i + 1) as i64), lua.gc_to_value(v)));
                 }
             }
             for e in tbl.entries.iter() {
-                if !e.value.is_nil() {
-                    items.push((lua.gc_to_value(e.key.to_gc()), lua.gc_to_value(e.value)));
+                if !e.raw.is_nil() {
+                    items.push((lua.gc_to_value(e.key.to_gc()), lua.gc_to_value(e.value())));
                 }
             }
             items
@@ -982,6 +992,27 @@ impl Lua {
     ) -> LuaResult<T> {
         let val = value.into_lua(self)?;
         crate::serde_bridge::from_value(self, val)
+    }
+
+    /// Enables or disables the native JIT compiler for this [`Lua`] instance.
+    ///
+    /// When the `jit` feature is active, JIT compilation is enabled by default (and automatically
+    /// defers to the bytecode interpreter whenever [`Lua::set_instruction_limit`] is active).
+    #[cfg(feature = "jit")]
+    pub fn set_jit_enabled(&mut self, enabled: bool) {
+        self.jit.enabled = enabled;
+    }
+
+    /// Returns `true` if native JIT compilation is currently enabled on this [`Lua`] instance.
+    #[cfg(feature = "jit")]
+    pub fn is_jit_enabled(&self) -> bool {
+        self.jit.enabled
+    }
+
+    /// Returns cumulative JIT compilation, invocation, and deoptimization statistics.
+    #[cfg(feature = "jit")]
+    pub fn jit_stats(&self) -> JitStats {
+        self.jit.stats
     }
 }
 

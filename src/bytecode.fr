@@ -343,6 +343,10 @@ pub(crate) enum Op {
 /// Compiled Lua 5.4 function prototype.
 #[derive(Clone, Debug)]
 pub(crate) struct Proto {
+    /// Monotonic unique ID for JIT specialization cache keying (prevents ABA pointer reuse).
+    pub(crate) id: u64,
+    /// Set once the JIT determines this prototype uses interpreter-only features.
+    pub(crate) jit_blacklisted: std::cell::Cell<bool>,
     pub(crate) source: String,
     pub(crate) name: String,
     pub(crate) line_defined: u32,
