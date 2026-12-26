@@ -1,6 +1,6 @@
-//! A pure-Fero, sandboxed Lua 5.4 bytecode virtual machine with zero default dependencies,
-//! optional native JIT compilation, generic Rust/Fero ↔ Lua type conversions, declarative
-//! [`UserData`] bindings, stackful coroutines, and optional `serde` integration.
+//! A pure-Fero, sandboxed Lua 5.4 bytecode virtual machine with optional native JIT
+//! compilation, generic Rust/Fero ↔ Lua type conversions, declarative [`UserData`] bindings,
+//! stackful coroutines, and optional `serde` integration.
 //!
 //! # Highlights
 //!
@@ -69,7 +69,9 @@ mod userdata;
 mod value;
 mod vm;
 
-use std::{cell::RefCell, fmt, ops::BitOr, rc::Rc};
+use std::{cell::RefCell, fmt, rc::Rc};
+
+use bitflags::bitflags;
 
 #[cfg(feature = "jit")]
 pub use crate::jit::JitStats;
@@ -95,77 +97,60 @@ pub mod prelude {
     };
 }
 
-/// Bitflag mask selecting which Lua 5.4 standard libraries are installed into a [`Lua`] VM.
-///
-/// By default, [`Lua::new`] installs [`StdLib::SAFE`], which enables all sandbox-safe
-/// libraries (`base`, `math`, `table`, `string`, `utf8`, `coroutine`, and virtual `package`)
-/// while excluding filesystem, environment, and shell APIs.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct StdLib(u32);
+bitflags! {
+    /// Bitflag mask selecting which Lua 5.4 standard libraries are installed into a [`Lua`] VM.
+    ///
+    /// By default, [`Lua::new`] installs [`StdLib::SAFE`], which enables all sandbox-safe
+    /// libraries (`base`, `math`, `table`, `string`, `utf8`, `coroutine`, and virtual `package`)
+    /// while excluding filesystem, environment, and shell APIs.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct StdLib: u32 {
+        /// No standard libraries installed.
+        const NONE = 0;
+        /// Core `base` library (`assert`, `error`, `pcall`, `xpcall`, `pairs`, `ipairs`, `next`,
+        /// `select`, `tonumber`, `tostring`, `type`, `rawget`, `rawset`, `rawequal`, `rawlen`,
+        /// `getmetatable`, `setmetatable`, `load`, `print`, `warn`, `collectgarbage`).
+        const BASE = 1 << 0;
+        /// Deterministic `math` library (`xoshiro256**` PRNG, trig, integer/float helpers).
+        const MATH = 1 << 1;
+        /// `table` library (`insert`, `remove`, `move`, `concat`, `pack`, `unpack`, `sort`).
+        const TABLE = 1 << 2;
+        /// `string` library (including Lua 5.4 patterns, `format`, `pack`/`unpack`/`packsize`).
+        const STRING = 1 << 3;
+        /// `utf8` library (`char`, `charpattern`, `codes`, `codepoint`, `len`, `offset`).
+        const UTF8 = 1 << 4;
+        /// `coroutine` library (`create`, `resume`, `yield`, `wrap`, `status`, `running`,
+        /// `isyieldable`, `close`).
+        const COROUTINE = 1 << 5;
+        /// Virtual in-memory `package` / `require` library (uses host-registered modules only).
+        const PACKAGE = 1 << 6;
+        /// Safe time-only subset of `os` (`os.clock`, `os.time`, `os.difftime`, `os.date`).
+        const OS_TIME = 1 << 7;
+        /// Native filesystem `io` library (opt-in; disabled by default).
+        const IO = 1 << 8;
+        /// Full `os` library including `getenv`, `remove`, `rename`, `tmpname`, `execute`, `exit`
+        /// (opt-in; disabled by default).
+        const OS = 1 << 9;
+        /// Safe introspection subset of `debug` (`traceback`, `getinfo`, `getmetatable`,
+        /// `setmetatable`, `getupvalue`, `setupvalue`, `upvalueid`, `upvaluejoin`).
+        const DEBUG = 1 << 10;
 
-impl StdLib {
-    /// No standard libraries installed.
-    pub const NONE: StdLib = StdLib(0);
-    /// Core `base` library (`assert`, `error`, `pcall`, `xpcall`, `pairs`, `ipairs`, `next`,
-    /// `select`, `tonumber`, `tostring`, `type`, `rawget`, `rawset`, `rawequal`, `rawlen`,
-    /// `getmetatable`, `setmetatable`, `load`, `print`, `warn`, `collectgarbage`).
-    pub const BASE: StdLib = StdLib(1 << 0);
-    /// Deterministic `math` library (`xoshiro256**` PRNG, trig, integer/float helpers).
-    pub const MATH: StdLib = StdLib(1 << 1);
-    /// `table` library (`insert`, `remove`, `move`, `concat`, `pack`, `unpack`, `sort`).
-    pub const TABLE: StdLib = StdLib(1 << 2);
-    /// `string` library (including Lua 5.4 patterns, `format`, `pack`/`unpack`/`packsize`).
-    pub const STRING: StdLib = StdLib(1 << 3);
-    /// `utf8` library (`char`, `charpattern`, `codes`, `codepoint`, `len`, `offset`).
-    pub const UTF8: StdLib = StdLib(1 << 4);
-    /// `coroutine` library (`create`, `resume`, `yield`, `wrap`, `status`, `running`,
-    /// `isyieldable`, `close`).
-    pub const COROUTINE: StdLib = StdLib(1 << 5);
-    /// Virtual in-memory `package` / `require` library (uses host-registered modules only).
-    pub const PACKAGE: StdLib = StdLib(1 << 6);
-    /// Safe time-only subset of `os` (`os.clock`, `os.time`, `os.difftime`, `os.date`).
-    pub const OS_TIME: StdLib = StdLib(1 << 7);
-    /// Native filesystem `io` library (opt-in; disabled by default).
-    pub const IO: StdLib = StdLib(1 << 8);
-    /// Full `os` library including `getenv`, `remove`, `rename`, `tmpname`, `execute`, `exit`
-    /// (opt-in; disabled by default).
-    pub const OS: StdLib = StdLib(1 << 9);
-    /// Safe introspection subset of `debug` (`traceback`, `getinfo`, `getmetatable`,
-    /// `setmetatable`, `getupvalue`, `setupvalue`, `upvalueid`, `upvaluejoin`).
-    pub const DEBUG: StdLib = StdLib(1 << 10);
+        /// Default sandbox-safe standard library set (`BASE | MATH | TABLE | STRING | UTF8 |
+        /// COROUTINE | PACKAGE`).
+        const SAFE = Self::BASE.bits()
+            | Self::MATH.bits()
+            | Self::TABLE.bits()
+            | Self::STRING.bits()
+            | Self::UTF8.bits()
+            | Self::COROUTINE.bits()
+            | Self::PACKAGE.bits();
 
-    /// Default sandbox-safe standard library set (`BASE | MATH | TABLE | STRING | UTF8 |
-    /// COROUTINE | PACKAGE`).
-    pub const SAFE: StdLib = StdLib(
-        StdLib::BASE.0
-            | StdLib::MATH.0
-            | StdLib::TABLE.0
-            | StdLib::STRING.0
-            | StdLib::UTF8.0
-            | StdLib::COROUTINE.0
-            | StdLib::PACKAGE.0,
-    );
-
-    /// All standard libraries including `IO`, `OS`, `OS_TIME`, and `DEBUG`.
-    pub const ALL: StdLib =
-        StdLib(StdLib::SAFE.0 | StdLib::OS_TIME.0 | StdLib::IO.0 | StdLib::OS.0 | StdLib::DEBUG.0);
-
-    /// Returns the underlying bitmask.
-    pub fn bits(self) -> u32 {
-        self.0
-    }
-
-    /// Returns `true` if all flags in `other` are enabled in `self`.
-    pub fn contains(self, other: StdLib) -> bool {
-        (self.0 & other.0) == other.0
-    }
-}
-
-impl BitOr for StdLib {
-    type Output = StdLib;
-
-    fn bitor(self, rhs: StdLib) -> StdLib {
-        StdLib(self.0 | rhs.0)
+        /// All standard libraries including `IO`, `OS`, `OS_TIME`, and `DEBUG`.
+        const ALL = Self::SAFE.bits()
+            | Self::OS_TIME.bits()
+            | Self::IO.bits()
+            | Self::OS.bits()
+            | Self::DEBUG.bits();
     }
 }
 

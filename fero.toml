@@ -1,6 +1,6 @@
 [package]
 name = "lua"
-version = "0.3.2"
+version = "0.3.3"
 description = "Pure-Fero sandboxed Lua 5.4 bytecode VM with optional native JIT compiler, generic host bindings, UserData traits, coroutines, GC, and optional serde support"
 license = "MIT"
 repository = "https://github.com/fero-crates/lua"
@@ -9,6 +9,7 @@ categories = ["game-development", "parser-implementations"]
 keywords = ["lua", "scripting", "vm", "modding", "sandbox"]
 
 [dependencies]
+bitflags = "0.1"
 codegen = { version = "0.2.0", default-features = false, features = ["jit"], optional = true }
 serde = { version = "0.1.6", optional = true }
 
