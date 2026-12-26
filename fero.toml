@@ -1,6 +1,6 @@
 [package]
 name = "lua"
-version = "0.3.3"
+version = "0.3.4"
 description = "Pure-Fero sandboxed Lua 5.4 bytecode VM with optional native JIT compiler, generic host bindings, UserData traits, coroutines, GC, and optional serde support"
 license = "MIT"
 repository = "https://github.com/fero-crates/lua"

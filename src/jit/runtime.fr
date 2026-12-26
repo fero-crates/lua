@@ -147,6 +147,9 @@ pub(crate) extern "C" fn jit_arr_grow_i64(
         let tbl = vm.heap.get_table_mut(tbl_id);
         match &mut tbl.array {
             TableArray::Ints(v) => {
+                if cur_len > v.capacity() {
+                    return 0;
+                }
                 unsafe {
                     v.set_len(cur_len);
                 }
@@ -191,6 +194,9 @@ pub(crate) extern "C" fn jit_arr_grow_f64(
         let tbl = vm.heap.get_table_mut(tbl_id);
         match &mut tbl.array {
             TableArray::Floats(v) => {
+                if cur_len > v.capacity() {
+                    return 0;
+                }
                 unsafe {
                     v.set_len(cur_len);
                 }
