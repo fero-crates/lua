@@ -1,0 +1,223 @@
+//! Integration tests for cross-VM handle safety (`vm_id` checks), standard I/O
+//! streams (`io.stdin`, `io.stdout`, `io.stderr`), `io.lines`/`file:lines`,
+//! `file:setvbuf`, and `os.execute` status/signal reporting.
+
+use lua::prelude::*;
+
+struct Tag(i64);
+
+impl UserData for Tag {
+    fn type_name() -> &'static str {
+        "Tag"
+    }
+}
+
+#[test]
+fn test_cross_vm_table_handle_rejected() {
+    let mut lua1 = Lua::new().unwrap();
+    let mut lua2 = Lua::new().unwrap();
+
+    let t1 = lua1.create_table().unwrap();
+    t1.set(&mut lua1, "k", 42i64).unwrap();
+    let t2 = lua2.create_table().unwrap();
+    t2.set(&mut lua2, "k", 99i64).unwrap();
+
+    // Handles from different VMs must never compare equal even with identical arena indices.
+    assert_ne!(t1, t2);
+    assert_ne!(lua1.globals(), lua2.globals());
+
+    // Passing t1 into lua2 must return Err rather than panicking or reading/corrupting t2.
+    assert!(t1.get::<_, i64>(&mut lua2, "k").is_err());
+    assert!(t1.set(&mut lua2, "k", 1i64).is_err());
+    assert!(t1.raw_get::<_, i64>(&mut lua2, "k").is_err());
+    assert!(t1.raw_set(&mut lua2, "k", 1i64).is_err());
+    assert!(t1.pairs::<String, i64>(&mut lua2).is_err());
+    assert!(t1.set_metatable(&mut lua2, Some(&t2)).is_err());
+    assert!(t2.set_metatable(&mut lua2, Some(&t1)).is_err());
+    assert!(lua2.set_global("bad_tbl", &t1).is_err());
+    assert!(lua2.load_with_env("return 1", "bad.lua", &t1).is_err());
+
+    // Non-fallible accessors must return safe defaults instead of panicking.
+    assert_eq!(t1.raw_len(&lua2), 0);
+    assert!(t1.metatable(&lua2).is_none());
+
+    // lua2's table must remain untouched.
+    assert_eq!(t2.get::<_, i64>(&mut lua2, "k").unwrap(), 99);
+}
+
+#[test]
+fn test_cross_vm_function_thread_userdata_rejected() {
+    let mut lua1 = Lua::new().unwrap();
+    let mut lua2 = Lua::new().unwrap();
+
+    let f1 = lua1.load("return 123", "f1.lua").unwrap();
+    let f2 = lua2.load("return 456", "f2.lua").unwrap();
+    assert_ne!(f1, f2);
+    assert!(f1.call::<_, i64>(&mut lua2, ()).is_err());
+    assert!(lua2.create_thread(&f1).is_err());
+    assert!(lua2.set_global("bad_fn", &f1).is_err());
+
+    let th1 = lua1.create_thread(&f1).unwrap();
+    let th2 = lua2.create_thread(&f2).unwrap();
+    assert_ne!(th1, th2);
+    assert!(th1.resume::<_, i64>(&mut lua2, ()).is_err());
+    assert!(th1.close(&mut lua2).is_err());
+    assert_eq!(th1.status(&lua2), "dead");
+    assert_eq!(th1.status(&lua1), "suspended");
+    assert!(lua2.set_global("bad_th", &th1).is_err());
+
+    let ud1 = lua1.create_userdata(Tag(7)).unwrap();
+    let ud2 = lua2.create_userdata(Tag(8)).unwrap();
+    assert_ne!(ud1, ud2);
+    assert!(!ud1.is::<Tag>(&lua2));
+    assert!(ud1.is::<Tag>(&lua1));
+    assert_eq!(ud1.type_name(&lua2), "");
+    assert_eq!(ud1.type_name(&lua1), "Tag");
+    assert!(ud1.metatable(&lua2).is_none());
+    assert!(ud1.borrow::<Tag, _, _>(&lua2, |t| t.0).is_err());
+    assert!(ud1.borrow_mut::<Tag, _, _>(&mut lua2, |t| t.0 += 1).is_err());
+    assert!(ud1.set_metatable(&mut lua2, None).is_err());
+    assert!(lua2.set_global("bad_ud", &ud1).is_err());
+
+    // Original VM handles still work cleanly.
+    assert_eq!(ud1.borrow::<Tag, _, _>(&lua1, |t| t.0).unwrap(), 7);
+    assert_eq!(f1.call::<_, i64>(&mut lua1, ()).unwrap(), 123);
+    assert_eq!(th1.resume::<_, i64>(&mut lua1, ()).unwrap(), 123);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn test_cross_vm_serde_from_value_rejected() {
+    let mut lua1 = Lua::new().unwrap();
+    let mut lua2 = Lua::new().unwrap();
+
+    let tbl1: Table = lua1.eval("{ 1, 2, 3 }").unwrap();
+    let res: LuaResult<Vec<i64>> = lua2.from_value(tbl1);
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_io_standard_streams() {
+    let mut lua = Lua::with_libs(StdLib::SAFE | StdLib::IO).unwrap();
+
+    // io.type must recognize standard streams as open files and non-files as nil.
+    assert_eq!(lua.eval::<String>("io.type(io.stdin)").unwrap(), "file");
+    assert_eq!(lua.eval::<String>("io.type(io.stdout)").unwrap(), "file");
+    assert_eq!(lua.eval::<String>("io.type(io.stderr)").unwrap(), "file");
+    assert_eq!(lua.eval::<Option<String>>("io.type({})").unwrap(), None);
+    assert_eq!(lua.eval::<Option<String>>("io.type(123)").unwrap(), None);
+
+    // Writing to stdout/stderr must return the stream handle itself.
+    assert!(lua.eval::<bool>("io.stdout:write('') == io.stdout").unwrap());
+    assert!(lua.eval::<bool>("io.stderr:write('') == io.stderr").unwrap());
+    assert!(lua.eval::<bool>("io.stdout:flush() == true").unwrap());
+    assert!(lua.eval::<bool>("io.stderr:flush() == true").unwrap());
+    assert!(lua.eval::<bool>("io.stdout:setvbuf('line') == true").unwrap());
+
+    // Standard streams cannot be closed and remain open after close() attempt.
+    let (closed, close_msg): (Option<bool>, String) = lua.eval("io.stdout:close()").unwrap();
+    assert_eq!(closed, None);
+    assert!(close_msg.contains("standard"));
+    assert_eq!(lua.eval::<String>("io.type(io.stdout)").unwrap(), "file");
+
+    // Direction mismatches and seek on standard streams return (nil, errmsg).
+    let (w_res, w_msg): (Option<Value>, String) = lua.eval("io.stdin:write('x')").unwrap();
+    assert!(w_res.is_none());
+    assert!(!w_msg.is_empty());
+
+    let (r_res, r_msg): (Option<String>, String) = lua.eval("io.stdout:read('l')").unwrap();
+    assert!(r_res.is_none());
+    assert!(!r_msg.is_empty());
+
+    let (s_res, s_msg): (Option<i64>, String) = lua.eval("io.stdout:seek()").unwrap();
+    assert!(s_res.is_none());
+    assert!(!s_msg.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_io_file_lines_setvbuf_and_close() {
+    let mut lua = Lua::with_libs(StdLib::SAFE | StdLib::IO).unwrap();
+    let path = std::env::temp_dir().join(format!("fero_lua_io_lines_{}.txt", std::process::id()));
+    let path_str = path.to_string_lossy().into_owned();
+    lua.set_global("test_path", path_str).unwrap();
+
+    lua.exec(
+        r#"
+        local f = assert(io.open(test_path, "w"))
+        assert(io.type(f) == "file")
+        assert(f:setvbuf("full") == true)
+        assert(f:write("alpha\nbeta\ngamma\n") == f)
+        assert(f:flush() == true)
+        assert(io.close(f) == true)
+        assert(io.type(f) == "closed file")
+
+        -- file:lines() iteration
+        local f2 = assert(io.open(test_path, "r"))
+        local collected = {}
+        for line in f2:lines() do
+            collected[#collected + 1] = line
+        end
+        assert(#collected == 3)
+        assert(collected[1] == "alpha")
+        assert(collected[2] == "beta")
+        assert(collected[3] == "gamma")
+        -- file:lines() does not auto-close
+        assert(io.type(f2) == "file")
+        assert(f2:close() == true)
+
+        -- io.lines(path) iteration with auto-close
+        local collected2 = {}
+        for line in io.lines(test_path) do
+            collected2[#collected2 + 1] = line
+        end
+        assert(#collected2 == 3)
+        assert(collected2[1] == "alpha" and collected2[3] == "gamma")
+
+        -- io.lines(path) early break closes via to-be-closed 4th iterator value
+        local first_only = nil
+        for line in io.lines(test_path) do
+            first_only = line
+            break
+        end
+        assert(first_only == "alpha")
+
+        -- multi-format file:read("l", "l")
+        local f3 = assert(io.open(test_path, "r"))
+        local l1, l2 = f3:read("l", "l")
+        assert(l1 == "alpha" and l2 == "beta")
+        assert(f3:close() == true)
+        "#,
+    )
+    .unwrap();
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_os_execute_exit_codes() {
+    let mut lua = Lua::with_libs(StdLib::SAFE | StdLib::OS).unwrap();
+
+    assert!(lua.eval::<bool>("os.execute()").unwrap());
+
+    let (ok, why, code): (bool, String, i64) = lua.eval("os.execute('exit 0')").unwrap();
+    assert!(ok);
+    assert_eq!(why, "exit");
+    assert_eq!(code, 0);
+
+    let (ok2, why2, code2): (Option<bool>, String, i64) = lua.eval("os.execute('exit 7')").unwrap();
+    assert_eq!(ok2, None);
+    assert_eq!(why2, "exit");
+    assert_eq!(code2, 7);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+#[test]
+fn test_os_execute_unix_signal() {
+    let mut lua = Lua::with_libs(StdLib::SAFE | StdLib::OS).unwrap();
+    let (ok, why, sig): (Option<bool>, String, i64) = lua.eval("os.execute('kill -9 $$')").unwrap();
+    assert_eq!(ok, None);
+    assert_eq!(why, "signal");
+    assert_eq!(sig, 9);
+}

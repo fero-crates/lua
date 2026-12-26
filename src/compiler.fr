@@ -14,12 +14,6 @@ fn next_proto_id() -> u64 {
     NEXT_PROTO_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-#[cfg(not(feature = "jit"))]
-#[inline]
-fn next_proto_id() -> u64 {
-    0
-}
-
 use crate::{
     ast::{
         BinOp, Expr, ExprKind, FuncBody, LocalAttr, LocalName, Stmt, StmtKind, TableField, UnOp,
@@ -210,6 +204,50 @@ struct Compiler {
     funcs: Vec<FuncState>,
 }
 
+#[cfg(feature = "jit")]
+fn build_proto(source: String, fs: FuncState) -> Proto {
+    Proto {
+        id: next_proto_id(),
+        jit_blacklisted: std::cell::Cell::new(false),
+        source,
+        name: fs.name,
+        line_defined: fs.line_defined,
+        num_params: fs.num_params,
+        is_vararg: fs.is_vararg,
+        max_stack: fs.max_stack,
+        code: fs.code,
+        fast_code: Vec::new(),
+        lines: fs.lines,
+        constants: fs.constants,
+        gc_consts: Vec::new(),
+        upvalues: fs.upvalues,
+        upvalue_names: fs.upvalue_names,
+        protos: fs.protos,
+        child_protos: Vec::new(),
+    }
+}
+
+#[cfg(not(feature = "jit"))]
+fn build_proto(source: String, fs: FuncState) -> Proto {
+    Proto {
+        source,
+        name: fs.name,
+        line_defined: fs.line_defined,
+        num_params: fs.num_params,
+        is_vararg: fs.is_vararg,
+        max_stack: fs.max_stack,
+        code: fs.code,
+        fast_code: Vec::new(),
+        lines: fs.lines,
+        constants: fs.constants,
+        gc_consts: Vec::new(),
+        upvalues: fs.upvalues,
+        upvalue_names: fs.upvalue_names,
+        protos: fs.protos,
+        child_protos: Vec::new(),
+    }
+}
+
 impl Compiler {
     fn new(source: &str) -> Compiler {
         Compiler {
@@ -248,25 +286,7 @@ impl Compiler {
             .emit(Op::Return { start: 0, count: 0 }, end_line);
 
         let fs = self.funcs.pop().expect("active FuncState");
-        Ok(Proto {
-            id: next_proto_id(),
-            jit_blacklisted: std::cell::Cell::new(false),
-            source: self.source.clone(),
-            name: fs.name,
-            line_defined: fs.line_defined,
-            num_params: fs.num_params,
-            is_vararg: fs.is_vararg,
-            max_stack: fs.max_stack,
-            code: fs.code,
-            fast_code: Vec::new(),
-            lines: fs.lines,
-            constants: fs.constants,
-            gc_consts: Vec::new(),
-            upvalues: fs.upvalues,
-            upvalue_names: fs.upvalue_names,
-            protos: fs.protos,
-            child_protos: Vec::new(),
-        })
+        Ok(build_proto(self.source.clone(), fs))
     }
 
     fn enter_scope(&mut self) {

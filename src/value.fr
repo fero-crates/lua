@@ -1,7 +1,15 @@
 //! Arena-based Mark-Sweep GC heap, Lua 5.4 runtime values, tables, upvalues,
 //! coroutines (threads), and host UserData storage.
 
-use std::{any::Any, cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    any::Any,
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::{
     bytecode::Proto,
@@ -970,13 +978,10 @@ pub(crate) enum BuiltinId {
     // io
     IoClose,
     IoFlush,
-    IoInput,
     IoLines,
     IoLinesIter,
     IoOpen,
-    IoOutput,
     IoRead,
-    IoTmpFile,
     IoType,
     IoWrite,
     FileClose,
@@ -1279,16 +1284,18 @@ pub(crate) struct LuaUserData {
     pub(crate) user_values: Vec<GcValue>,
 }
 
-/// Shared host-root pinning table so host handles (`TableRef`, `FunctionRef`, etc.)
+/// Shared host-root pinning table so host handles (`Table`, `Function`, etc.)
 /// remain alive across garbage collection cycles and auto-unroot on `Drop`.
 pub(crate) struct RootRegistry {
+    pub(crate) vm_id: u64,
     pub(crate) entries: HashMap<usize, GcValue>,
     pub(crate) next_id: usize,
 }
 
 impl RootRegistry {
-    pub(crate) fn new() -> Rc<RefCell<RootRegistry>> {
+    pub(crate) fn new(vm_id: u64) -> Rc<RefCell<RootRegistry>> {
         Rc::new(RefCell::new(RootRegistry {
+            vm_id,
             entries: HashMap::new(),
             next_id: 1,
         }))
@@ -1298,18 +1305,21 @@ impl RootRegistry {
         let mut r = reg.borrow_mut();
         let id = r.next_id;
         r.next_id += 1;
+        let vm_id = r.vm_id;
         r.entries.insert(id, val);
         Rc::new(RootToken {
             id,
+            vm_id,
             val,
             registry: Rc::clone(reg),
         })
     }
 }
 
-/// RAII GC root handle shared via `Rc` inside public `*Ref` handles.
+/// RAII GC root handle shared via `Rc` inside public host handles.
 pub(crate) struct RootToken {
     id: usize,
+    pub(crate) vm_id: u64,
     pub(crate) val: GcValue,
     registry: Rc<RefCell<RootRegistry>>,
 }
@@ -1328,6 +1338,7 @@ pub(crate) struct GcSlot<T> {
 
 /// Arena-based Mark-Sweep GC heap with byte-level memory limit enforcement.
 pub(crate) struct GcHeap {
+    pub(crate) vm_id: u64,
     pub(crate) strings: Vec<Option<GcSlot<Vec<u8>>>>,
     pub(crate) free_strings: Vec<usize>,
     pub(crate) intern_buckets: Vec<u32>,
@@ -1369,7 +1380,9 @@ fn mark_proto_consts(proto: &Proto, worklist: &mut Vec<GcValue>) {
 
 impl GcHeap {
     pub(crate) fn new() -> GcHeap {
+        let vm_id = NEXT_VM_ID.fetch_add(1, Ordering::Relaxed);
         GcHeap {
+            vm_id,
             strings: Vec::new(),
             free_strings: Vec::new(),
             intern_buckets: vec![EMPTY_BUCKET; 256],
@@ -1388,7 +1401,7 @@ impl GcHeap {
             memory_limit: None,
             gc_threshold: 512 * 1024,
             gc_paused: false,
-            host_roots: RootRegistry::new(),
+            host_roots: RootRegistry::new(vm_id),
         }
     }
 

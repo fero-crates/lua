@@ -1,0 +1,97 @@
+//! Example demonstrating cooperative coroutine yielding (`Lua::yield_values` +
+//! `Thread::resume`), per-mod isolated sandboxing (`Lua::load_with_env` +
+//! `Lua::set_instruction_limit`), and optional native JIT statistics.
+
+use lua::prelude::*;
+
+#[cfg(feature = "jit")]
+fn report_jit_stats(lua: &Lua) {
+    let stats = lua.jit_stats();
+    println!(
+        "JIT: enabled={}, compiled={}, calls={}, deopts={}",
+        lua.is_jit_enabled(),
+        stats.compiled_functions,
+        stats.jit_calls,
+        stats.deopts
+    );
+}
+
+#[cfg(not(feature = "jit"))]
+fn report_jit_stats(_lua: &Lua) {
+    println!("JIT: disabled (run with `--features jit` to enable native compilation)");
+}
+
+fn main() -> LuaResult<()> {
+    let mut lua = Lua::new()?;
+
+    // 1. Cooperative yielding from a host callback into a Lua coroutine
+    lua.set_function("wait", |lua, secs: f64| {
+        lua.yield_values(secs)?;
+        Ok(())
+    })?;
+
+    let ai_script = lua.load(
+        r#"
+        local elapsed = 0.0
+        for step = 1, 3 do
+            local dt = wait(step * 0.5)
+            elapsed = elapsed + dt
+        end
+        return elapsed
+        "#,
+        "ai.lua",
+    )?;
+    let co = lua.create_thread(&ai_script)?;
+
+    let mut tick = 0usize;
+    let mut resume_arg = 0.0f64;
+    loop {
+        let out: f64 = if tick == 0 {
+            co.resume(&mut lua, ())?
+        } else {
+            co.resume(&mut lua, resume_arg)?
+        };
+        tick += 1;
+        if co.status(&lua) == "suspended" {
+            println!("tick {}: script yielded wait({:.1}s)", tick, out);
+            resume_arg = out;
+        } else {
+            println!("coroutine finished after {:.1}s simulated time", out);
+            break;
+        }
+    }
+
+    // 2. Per-mod isolated environment with an instruction budget
+    lua.set_instruction_limit(Some(50_000));
+    let mod_env = lua.create_table()?;
+    mod_env.set(&mut lua, "multiplier", 3i64)?;
+    let mod_chunk = lua.load_with_env(
+        "result = 14 * multiplier; return result",
+        "sandbox_mod.lua",
+        &mod_env,
+    )?;
+    let mod_res: i64 = mod_chunk.call(&mut lua, ())?;
+    let global_leak: Option<i64> = lua.get_global("result")?;
+    println!(
+        "sandboxed mod result = {} (global leak = {:?})",
+        mod_res, global_leak
+    );
+
+    // 3. Hot numeric loop (runs natively when `--features jit` is enabled)
+    lua.set_instruction_limit(None);
+    let hot = lua.load(
+        r#"
+        local sum = 0
+        for i = 1, 100000 do
+            sum = sum + i
+        end
+        return sum
+        "#,
+        "hot_loop.lua",
+    )?;
+    let total: i64 = hot.call(&mut lua, ())?;
+    println!("hot loop sum(1..100000) = {}", total);
+    report_jit_stats(&lua);
+
+    Ok(())
+}

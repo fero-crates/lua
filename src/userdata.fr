@@ -171,6 +171,7 @@ fn extract_userdata_rc(lua: &Lua, first: Option<Value>) -> LuaResult<Rc<RefCell<
     let Value::UserData(ud) = val else {
         return Err(LuaError::type_error("userdata", val.type_name()));
     };
+    ud.check_vm(lua)?;
     Ok(Rc::clone(&lua.heap.get_userdata(ud.id()).data))
 }
 
@@ -288,18 +289,29 @@ impl Lua {
 
 impl AnyUserData {
     /// Returns `true` if the underlying host object has concrete type `T`.
+    ///
+    /// Returns `false` if this handle belongs to a different [`Lua`] instance.
     pub fn is<T: 'static>(&self, lua: &Lua) -> bool {
+        if self.vm_id() != lua.vm_id() {
+            return false;
+        }
         let ud = lua.heap.get_userdata(self.id());
         ud.data.borrow().is::<T>()
     }
 
     /// Returns the Lua type name of this UserData object.
+    ///
+    /// Returns an empty string if this handle belongs to a different [`Lua`] instance.
     pub fn type_name(&self, lua: &Lua) -> String {
+        if self.vm_id() != lua.vm_id() {
+            return String::new();
+        }
         lua.heap.get_userdata(self.id()).type_name.clone()
     }
 
     /// Immutably borrows the underlying host object of type `T`.
     pub fn borrow<T: 'static, R, F: FnOnce(&T) -> R>(&self, lua: &Lua, f: F) -> LuaResult<R> {
+        self.check_vm(lua)?;
         let ud = lua.heap.get_userdata(self.id());
         let borrowed = ud
             .data
@@ -317,6 +329,7 @@ impl AnyUserData {
         lua: &mut Lua,
         f: F,
     ) -> LuaResult<R> {
+        self.check_vm(lua)?;
         let ud = lua.heap.get_userdata(self.id());
         let mut borrowed = ud
             .data
@@ -329,7 +342,12 @@ impl AnyUserData {
     }
 
     /// Returns this UserData's metatable, if any.
+    ///
+    /// Returns `None` if this handle belongs to a different [`Lua`] instance.
     pub fn metatable(&self, lua: &Lua) -> Option<crate::Table> {
+        if self.vm_id() != lua.vm_id() {
+            return None;
+        }
         lua.heap
             .get_userdata(self.id())
             .metatable
@@ -338,6 +356,10 @@ impl AnyUserData {
 
     /// Sets or clears this UserData's metatable.
     pub fn set_metatable(&self, lua: &mut Lua, mt: Option<&crate::Table>) -> LuaResult<()> {
+        self.check_vm(lua)?;
+        if let Some(t) = mt {
+            t.check_vm(lua)?;
+        }
         lua.heap.get_userdata_mut(self.id()).metatable = mt.map(|t| t.id());
         Ok(())
     }

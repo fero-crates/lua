@@ -14,7 +14,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          # - macos-latest
+          - macos-latest
           - windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,17 +37,27 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
-      - name: Run tests (default features)
-        run: fero test --check -D warnings
+      - name: Check all targets (default & all features)
+        run: |
+          fero check --all-targets -D warnings
+          fero check --all-features --all-targets -D warnings
+
+      - name: Run tests (no default features)
+        run: fero test --no-default-features --check -D warnings
+
+      - name: Run tests (jit feature only)
+        run: fero test --features jit --check -D warnings
+
+      - name: Run tests (serde feature only)
+        run: fero test --features serde --check -D warnings
 
       - name: Run tests (all features)
         run: fero test --all-features --check -D warnings
 
-      - name: Check examples
-        run: fero check --examples -D warnings
-
       - name: Check benchmarks
-        run: fero bench --no-run --check -D warnings
+        run: |
+          fero bench --no-run --check -D warnings
+          fero bench --no-run --all-features --check -D warnings
 
       - name: Check docs
         run: |
@@ -60,3 +70,4 @@ jobs:
           fero check --all-features -D warnings --target linux-x64
           fero check --all-features -D warnings --target windows-x64
           fero check --all-features -D warnings --target js-wasm32
+          fero check --no-default-features -D warnings --target js-wasm32

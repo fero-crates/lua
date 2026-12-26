@@ -88,59 +88,12 @@ impl VmError {
 
 pub(crate) type VmResult<T> = Result<T, VmError>;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct ClockAnchor {
-    start: std::time::Instant,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ClockAnchor {
-    pub(crate) fn now() -> ClockAnchor {
-        ClockAnchor {
-            start: std::time::Instant::now(),
-        }
-    }
-
-    pub(crate) fn elapsed_secs(&self) -> f64 {
-        self.start.elapsed().as_secs_f64()
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) struct ClockAnchor;
-
-#[cfg(target_arch = "wasm32")]
-impl ClockAnchor {
-    pub(crate) fn now() -> ClockAnchor {
-        ClockAnchor
-    }
-
-    pub(crate) fn elapsed_secs(&self) -> f64 {
-        0.0
-    }
-}
-
 #[derive(Copy, Clone)]
 pub(crate) struct FrameTarget {
     pub(crate) ret_dst: usize,
     pub(crate) expected_rets: u16,
     pub(crate) is_boundary: bool,
     pub(crate) pcall_handler: Option<GcValue>,
-}
-
-#[cfg(feature = "jit")]
-pub(crate) type JitState = crate::jit::JitEngine;
-
-#[cfg(not(feature = "jit"))]
-pub(crate) struct JitState;
-
-#[cfg(not(feature = "jit"))]
-impl JitState {
-    pub(crate) fn new() -> JitState {
-        JitState
-    }
-
-    pub(crate) fn clear_concat_cache(&mut self) {}
 }
 
 /// Sandboxed Lua 5.4 virtual machine with Mark-Sweep GC, full standard library,
@@ -168,13 +121,168 @@ pub struct Lua {
     pub(crate) file_mt: Option<usize>,
     pub(crate) next_fn_id: Option<usize>,
     pub(crate) ipairs_aux_fn_id: Option<usize>,
-    pub(crate) clock_anchor: ClockAnchor,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) clock_anchor: std::time::Instant,
     pub(crate) field_cache: [FieldCache; 64],
-    pub(crate) jit: JitState,
+    #[cfg(feature = "jit")]
+    pub(crate) jit: crate::jit::JitEngine,
 }
 
 /// Internal alias preserved for `stdlib` modules.
 pub(crate) type Vm = Lua;
+
+fn empty_field_cache() -> [FieldCache; 64] {
+    [FieldCache {
+        tbl_id: u32::MAX,
+        sid: 0,
+        version: 0,
+        entry_idx: 0,
+    }; 64]
+}
+
+#[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+fn construct_lua(
+    heap: GcHeap,
+    globals: usize,
+    registry: usize,
+    main_thread: usize,
+    enabled_libs: u32,
+) -> Lua {
+    Lua {
+        heap,
+        globals,
+        registry,
+        main_thread,
+        current_thread: main_thread,
+        caller_threads: Vec::new(),
+        type_mts: TypeMetatables::default(),
+        userdata_mts: Vec::new(),
+        host_fns: HashMap::new(),
+        next_host_fn_id: 1,
+        print_handler: None,
+        warn_enabled: false,
+        virtual_modules: HashMap::new(),
+        custom_loader: None,
+        instruction_limit: None,
+        instruction_count: 0,
+        rng_state: [0, 0, 0, 0],
+        enabled_libs,
+        pending_host_yield: None,
+        file_mt: None,
+        next_fn_id: None,
+        ipairs_aux_fn_id: None,
+        clock_anchor: std::time::Instant::now(),
+        field_cache: empty_field_cache(),
+        jit: crate::jit::JitEngine::new(),
+    }
+}
+
+#[cfg(all(feature = "jit", target_arch = "wasm32"))]
+fn construct_lua(
+    heap: GcHeap,
+    globals: usize,
+    registry: usize,
+    main_thread: usize,
+    enabled_libs: u32,
+) -> Lua {
+    Lua {
+        heap,
+        globals,
+        registry,
+        main_thread,
+        current_thread: main_thread,
+        caller_threads: Vec::new(),
+        type_mts: TypeMetatables::default(),
+        userdata_mts: Vec::new(),
+        host_fns: HashMap::new(),
+        next_host_fn_id: 1,
+        print_handler: None,
+        warn_enabled: false,
+        virtual_modules: HashMap::new(),
+        custom_loader: None,
+        instruction_limit: None,
+        instruction_count: 0,
+        rng_state: [0, 0, 0, 0],
+        enabled_libs,
+        pending_host_yield: None,
+        file_mt: None,
+        next_fn_id: None,
+        ipairs_aux_fn_id: None,
+        field_cache: empty_field_cache(),
+        jit: crate::jit::JitEngine::new(),
+    }
+}
+
+#[cfg(all(not(feature = "jit"), not(target_arch = "wasm32")))]
+fn construct_lua(
+    heap: GcHeap,
+    globals: usize,
+    registry: usize,
+    main_thread: usize,
+    enabled_libs: u32,
+) -> Lua {
+    Lua {
+        heap,
+        globals,
+        registry,
+        main_thread,
+        current_thread: main_thread,
+        caller_threads: Vec::new(),
+        type_mts: TypeMetatables::default(),
+        userdata_mts: Vec::new(),
+        host_fns: HashMap::new(),
+        next_host_fn_id: 1,
+        print_handler: None,
+        warn_enabled: false,
+        virtual_modules: HashMap::new(),
+        custom_loader: None,
+        instruction_limit: None,
+        instruction_count: 0,
+        rng_state: [0, 0, 0, 0],
+        enabled_libs,
+        pending_host_yield: None,
+        file_mt: None,
+        next_fn_id: None,
+        ipairs_aux_fn_id: None,
+        clock_anchor: std::time::Instant::now(),
+        field_cache: empty_field_cache(),
+    }
+}
+
+#[cfg(all(not(feature = "jit"), target_arch = "wasm32"))]
+fn construct_lua(
+    heap: GcHeap,
+    globals: usize,
+    registry: usize,
+    main_thread: usize,
+    enabled_libs: u32,
+) -> Lua {
+    Lua {
+        heap,
+        globals,
+        registry,
+        main_thread,
+        current_thread: main_thread,
+        caller_threads: Vec::new(),
+        type_mts: TypeMetatables::default(),
+        userdata_mts: Vec::new(),
+        host_fns: HashMap::new(),
+        next_host_fn_id: 1,
+        print_handler: None,
+        warn_enabled: false,
+        virtual_modules: HashMap::new(),
+        custom_loader: None,
+        instruction_limit: None,
+        instruction_count: 0,
+        rng_state: [0, 0, 0, 0],
+        enabled_libs,
+        pending_host_yield: None,
+        file_mt: None,
+        next_fn_id: None,
+        ipairs_aux_fn_id: None,
+        field_cache: empty_field_cache(),
+    }
+}
 
 impl Lua {
     pub(crate) fn new_vm(enabled_libs: u32) -> LuaResult<Lua> {
@@ -189,41 +297,20 @@ impl Lua {
             .get_table_mut(globals)
             .raw_set(GcValue::Str(g_key), GcValue::Table(globals));
 
-        let mut vm = Lua {
-            heap,
-            globals,
-            registry,
-            main_thread,
-            current_thread: main_thread,
-            caller_threads: Vec::new(),
-            type_mts: TypeMetatables::default(),
-            userdata_mts: Vec::new(),
-            host_fns: HashMap::new(),
-            next_host_fn_id: 1,
-            print_handler: None,
-            warn_enabled: false,
-            virtual_modules: HashMap::new(),
-            custom_loader: None,
-            instruction_limit: None,
-            instruction_count: 0,
-            rng_state: [0, 0, 0, 0],
-            enabled_libs,
-            pending_host_yield: None,
-            file_mt: None,
-            next_fn_id: None,
-            ipairs_aux_fn_id: None,
-            clock_anchor: ClockAnchor::now(),
-            field_cache: [FieldCache {
-                tbl_id: u32::MAX,
-                sid: 0,
-                version: 0,
-                entry_idx: 0,
-            }; 64],
-            jit: JitState::new(),
-        };
+        let mut vm = construct_lua(heap, globals, registry, main_thread, enabled_libs);
         vm.seed_rng(0x5EED_CAFE_1234_5678, 0x9E37_79B9_7F4A_7C15);
         stdlib::install_libs(&mut vm, enabled_libs)?;
         Ok(vm)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn elapsed_clock_secs(&self) -> f64 {
+        self.clock_anchor.elapsed().as_secs_f64()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn elapsed_clock_secs(&self) -> f64 {
+        0.0
     }
 
     #[cfg(feature = "jit")]
@@ -256,14 +343,25 @@ impl Lua {
         })
     }
 
+    #[cfg(not(feature = "jit"))]
+    #[inline]
+    fn try_jit_closure_call(
+        &mut self,
+        _func_id: usize,
+        _args: &[GcValue],
+    ) -> Option<NativeOutcome> {
+        None
+    }
+
     #[cfg(feature = "jit")]
-    fn prune_jit_slots(&mut self) {
+    fn on_gc_jit_cleanup(&mut self) {
         fn collect_proto_ids(p: &crate::bytecode::Proto, out: &mut std::collections::HashSet<u64>) {
             out.insert(p.id);
             for child in p.child_protos.iter() {
                 collect_proto_ids(child, out);
             }
         }
+        self.jit.clear_concat_cache();
         let mut live = std::collections::HashSet::new();
         for slot in self.heap.funcs.iter() {
             if let Some(fslot) = slot {
@@ -277,15 +375,47 @@ impl Lua {
 
     #[cfg(not(feature = "jit"))]
     #[inline]
-    fn prune_jit_slots(&mut self) {}
+    fn on_gc_jit_cleanup(&mut self) {}
+
+    #[cfg(feature = "jit")]
+    fn try_jit_exec_call(
+        &mut self,
+        req: CallReq,
+        callee_raw: GcValue,
+        arg_start: usize,
+        actual_nargs: usize,
+    ) -> Option<VmResult<Option<LoopStop>>> {
+        if self.is_jit_active() && actual_nargs <= 8 {
+            if let GcValue::Func(func_id) = callee_raw {
+                if let LuaFunc::Closure(c) = self.heap.get_func(func_id) {
+                    if !c.proto.jit_blacklisted.get() {
+                        let mut arg_buf = [GcValue::Nil; 8];
+                        {
+                            let th = self.heap.get_thread(req.tid);
+                            arg_buf[..actual_nargs]
+                                .copy_from_slice(&th.stack[arg_start..arg_start + actual_nargs]);
+                        }
+                        if let Some(outcome) =
+                            self.try_jit_closure_call(func_id, &arg_buf[..actual_nargs])
+                        {
+                            return Some(self.finish_native_outcome(req, outcome));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 
     #[cfg(not(feature = "jit"))]
     #[inline]
-    fn try_jit_closure_call(
+    fn try_jit_exec_call(
         &mut self,
-        _func_id: usize,
-        _args: &[GcValue],
-    ) -> Option<NativeOutcome> {
+        _req: CallReq,
+        _callee_raw: GcValue,
+        _arg_start: usize,
+        _actual_nargs: usize,
+    ) -> Option<VmResult<Option<LoopStop>>> {
         None
     }
 
@@ -385,8 +515,7 @@ impl Lua {
         for ce in self.field_cache.iter_mut() {
             ce.tbl_id = u32::MAX;
         }
-        self.jit.clear_concat_cache();
-        self.prune_jit_slots();
+        self.on_gc_jit_cleanup();
     }
 
     pub(crate) fn maybe_gc(&mut self) {
@@ -1688,24 +1817,8 @@ impl Lua {
         let actual_nargs = arg_end - arg_start;
 
         // Zero-allocation fast path for <= 8-arg Lua closure JIT calls!
-        if self.is_jit_active() && actual_nargs <= 8 {
-            if let GcValue::Func(func_id) = callee_raw {
-                if let LuaFunc::Closure(c) = self.heap.get_func(func_id) {
-                    if !c.proto.jit_blacklisted.get() {
-                        let mut arg_buf = [GcValue::Nil; 8];
-                        {
-                            let th = self.heap.get_thread(tid);
-                            arg_buf[..actual_nargs]
-                                .copy_from_slice(&th.stack[arg_start..arg_start + actual_nargs]);
-                        }
-                        if let Some(outcome) =
-                            self.try_jit_closure_call(func_id, &arg_buf[..actual_nargs])
-                        {
-                            return self.finish_native_outcome(req, outcome);
-                        }
-                    }
-                }
-            }
+        if let Some(res) = self.try_jit_exec_call(req, callee_raw, arg_start, actual_nargs) {
+            return res;
         }
 
         // Zero-allocation fast path for common non-tail, <=8-arg built-in calls without upvalues!

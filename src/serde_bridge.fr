@@ -343,15 +343,17 @@ struct LuaDeserializer<'a> {
     value: Value,
 }
 
-fn table_looks_like_seq(lua: &Lua, tbl: &Table) -> bool {
+fn table_looks_like_seq(lua: &Lua, tbl: &Table) -> LuaResult<bool> {
+    tbl.check_vm(lua)?;
     let inner = lua.heap.get_table(tbl.id());
     if inner.live_hash > 0 {
-        return false;
+        return Ok(false);
     }
-    true
+    Ok(true)
 }
 
 fn read_seq_values(lua: &mut Lua, tbl: &Table) -> LuaResult<Vec<Value>> {
+    tbl.check_vm(lua)?;
     let len = tbl.raw_len(lua);
     let mut items = Vec::with_capacity(len);
     for i in 1..=len {
@@ -375,7 +377,7 @@ impl<'de, 'a> Deserializer<'de> for LuaDeserializer<'a> {
                 Err(e) => visitor.visit_byte_buf(e.into_bytes()),
             },
             Value::Table(tbl) => {
-                if table_looks_like_seq(self.lua, &tbl) {
+                if table_looks_like_seq(self.lua, &tbl)? {
                     let items = read_seq_values(self.lua, &tbl)?;
                     visitor.visit_seq(LuaSeqAccess {
                         lua: self.lua,

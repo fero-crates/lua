@@ -297,13 +297,10 @@ pub(crate) fn dispatch_builtin(
         | BuiltinId::OsTmpName
         | BuiltinId::IoClose
         | BuiltinId::IoFlush
-        | BuiltinId::IoInput
         | BuiltinId::IoLines
         | BuiltinId::IoLinesIter
         | BuiltinId::IoOpen
-        | BuiltinId::IoOutput
         | BuiltinId::IoRead
-        | BuiltinId::IoTmpFile
         | BuiltinId::IoType
         | BuiltinId::IoWrite
         | BuiltinId::FileClose

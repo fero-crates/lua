@@ -54,6 +54,7 @@ pub(crate) fn install_io(vm: &mut Vm) -> LuaResult<()> {
     set_table_builtin(vm, fmethods, "close", BuiltinId::FileClose)?;
     set_table_builtin(vm, fmethods, "flush", BuiltinId::FileFlush)?;
     set_table_builtin(vm, fmethods, "seek", BuiltinId::FileSeek)?;
+    set_table_builtin(vm, fmethods, "setvbuf", BuiltinId::FileSetVBuf)?;
     set_table_builtin(vm, fmethods, "lines", BuiltinId::FileLines)?;
     set_table_field(vm, fmt, "__index", GcValue::Table(fmethods))?;
     set_table_builtin(vm, fmt, "__close", BuiltinId::FileClose)?;
@@ -62,9 +63,9 @@ pub(crate) fn install_io(vm: &mut Vm) -> LuaResult<()> {
     vm.file_mt = Some(fmt);
 
     // Standard stream handles `io.stdin`, `io.stdout`, `io.stderr`
-    let stdin_ud = alloc_std_stream(vm, fmt)?;
-    let stdout_ud = alloc_std_stream(vm, fmt)?;
-    let stderr_ud = alloc_std_stream(vm, fmt)?;
+    let stdin_ud = alloc_std_stream(vm, fmt, StdStreamKind::Stdin)?;
+    let stdout_ud = alloc_std_stream(vm, fmt, StdStreamKind::Stdout)?;
+    let stderr_ud = alloc_std_stream(vm, fmt, StdStreamKind::Stderr)?;
     set_table_field(vm, tbl, "stdin", GcValue::UserData(stdin_ud))?;
     set_table_field(vm, tbl, "stdout", GcValue::UserData(stdout_ud))?;
     set_table_field(vm, tbl, "stderr", GcValue::UserData(stderr_ud))?;
@@ -74,10 +75,39 @@ pub(crate) fn install_io(vm: &mut Vm) -> LuaResult<()> {
     Ok(())
 }
 
-fn alloc_std_stream(vm: &mut Vm, fmt: usize) -> LuaResult<usize> {
+#[derive(Copy, Clone)]
+enum StdStreamKind {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn alloc_std_stream(vm: &mut Vm, fmt: usize, stream: StdStreamKind) -> LuaResult<usize> {
+    let kind = match stream {
+        StdStreamKind::Stdin => LuaFileKind::Stdin(std::io::stdin()),
+        StdStreamKind::Stdout => LuaFileKind::Stdout,
+        StdStreamKind::Stderr => LuaFileKind::Stderr,
+    };
     let ud = LuaUserData {
         type_name: "FILE*".to_string(),
-        data: Rc::new(RefCell::new(0u8)),
+        data: Rc::new(RefCell::new(LuaFileHandle { kind })),
+        metatable: Some(fmt),
+        user_values: Vec::new(),
+    };
+    vm.heap.alloc_userdata(ud)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn alloc_std_stream(vm: &mut Vm, fmt: usize, stream: StdStreamKind) -> LuaResult<usize> {
+    let kind = match stream {
+        StdStreamKind::Stdin => LuaFileKind::Stdin,
+        StdStreamKind::Stdout => LuaFileKind::Stdout,
+        StdStreamKind::Stderr => LuaFileKind::Stderr,
+    };
+    let ud = LuaUserData {
+        type_name: "FILE*".to_string(),
+        data: Rc::new(RefCell::new(LuaFileHandle { kind })),
         metatable: Some(fmt),
         user_values: Vec::new(),
     };
@@ -102,13 +132,13 @@ pub(crate) fn install_debug(vm: &mut Vm) -> LuaResult<()> {
 pub(crate) fn call(
     vm: &mut Vm,
     id: BuiltinId,
-    _upvalues: &[GcValue],
+    upvalues: &[GcValue],
     args: &[GcValue],
 ) -> VmResult<NativeOutcome> {
     match id {
         BuiltinId::OsClock => Ok(NativeOutcome::Return(
             vec![GcValue::Float(
-            vm.clock_anchor.elapsed_secs(),
+            vm.elapsed_clock_secs(),
         )],
         )),
         BuiltinId::OsDifftime => {
@@ -134,8 +164,14 @@ pub(crate) fn call(
         BuiltinId::OsTmpName => os_tmpname_impl(vm),
 
         BuiltinId::IoOpen => io_open_impl(vm, args),
-        BuiltinId::IoClose => Ok(NativeOutcome::Return(vec![GcValue::Bool(true)])),
-        BuiltinId::IoFlush => Ok(NativeOutcome::Return(vec![GcValue::Bool(true)])),
+        BuiltinId::IoClose => {
+            if !args.is_empty() && !args[0].is_nil() {
+                file_close_impl(vm, args)
+            } else {
+                Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
+            }
+        }
+        BuiltinId::IoFlush => io_flush_impl(),
         BuiltinId::IoRead => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
         BuiltinId::IoWrite => {
             for i in 0..args.len() {
@@ -146,12 +182,14 @@ pub(crate) fn call(
             Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
         }
         BuiltinId::IoLines => io_lines_impl(vm, args),
+        BuiltinId::IoLinesIter => io_lines_iter_impl(vm, upvalues),
         BuiltinId::IoType => io_type_impl(vm, args),
         BuiltinId::FileRead => file_read_impl(vm, args),
         BuiltinId::FileWrite => file_write_impl(vm, args),
         BuiltinId::FileClose => file_close_impl(vm, args),
         BuiltinId::FileFlush => file_flush_impl(vm, args),
         BuiltinId::FileSeek => file_seek_impl(vm, args),
+        BuiltinId::FileSetVBuf => file_setvbuf_impl(vm, args),
         BuiltinId::FileLines => file_lines_impl(vm, args),
 
         BuiltinId::DebugTraceback => {
@@ -794,13 +832,13 @@ fn os_execute_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
     let status = run_shell_cmd(&cmd);
     match status {
         Ok(st) => {
-            let code = st.code().unwrap_or(1) as i64;
-            let exit_s = vm.heap.alloc_str("exit").map_err(VmError::from_lua_error)?;
+            let (reason, code) = exit_status_reason(st);
+            let reason_s = vm.heap.alloc_str(reason).map_err(VmError::from_lua_error)?;
             if st.success() {
                 Ok(NativeOutcome::Return(
                     vec![
                     GcValue::Bool(true),
-                    GcValue::Str(exit_s),
+                    GcValue::Str(reason_s),
                     GcValue::Int(code),
                 ],
                 ))
@@ -808,7 +846,7 @@ fn os_execute_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
                 Ok(NativeOutcome::Return(
                     vec![
                     GcValue::Nil,
-                    GcValue::Str(exit_s),
+                    GcValue::Str(reason_s),
                     GcValue::Int(code),
                 ],
                 ))
@@ -816,6 +854,21 @@ fn os_execute_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
         }
         Err(_) => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
     }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
+fn exit_status_reason(st: std::process::ExitStatus) -> (&'static str, i64) {
+    if let Some(code) = st.code() {
+        ("exit", code as i64)
+    } else {
+        st.signal()
+            .map_or(("exit", 1), |sig| ("signal", sig as i64))
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+fn exit_status_reason(st: std::process::ExitStatus) -> (&'static str, i64) {
+    ("exit", st.code().unwrap_or(1) as i64)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
@@ -881,8 +934,74 @@ fn os_tmpname_impl(vm: &mut Vm) -> VmResult<NativeOutcome> {
 // =============================================================================
 
 #[cfg(not(target_arch = "wasm32"))]
+enum LuaFileKind {
+    File(std::fs::File),
+    Stdin(std::io::Stdin),
+    Stdout,
+    Stderr,
+    Closed,
+}
+
+#[cfg(target_arch = "wasm32")]
+enum LuaFileKind {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
 struct LuaFileHandle {
-    file: Option<std::fs::File>,
+    kind: LuaFileKind,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LuaFileHandle {
+    fn is_open(&self) -> bool {
+        !matches!(self.kind, LuaFileKind::Closed)
+    }
+
+    fn read_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{AsyncReadExt, Read};
+        match &mut self.kind {
+            LuaFileKind::File(f) => f.read(buf),
+            LuaFileKind::Stdin(s) => std::task::block_on(s.read(buf)),
+            LuaFileKind::Stdout | LuaFileKind::Stderr => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot read from output stream",
+            )),
+            LuaFileKind::Closed => Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "attempt to use a closed file",
+            )),
+        }
+    }
+
+    fn read_all(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+        use std::io::{AsyncReadExt, Read};
+        match &mut self.kind {
+            LuaFileKind::File(f) => f.read_to_end(buf),
+            LuaFileKind::Stdin(s) => std::task::block_on(s.read_to_end(buf)),
+            LuaFileKind::Stdout | LuaFileKind::Stderr => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot read from output stream",
+            )),
+            LuaFileKind::Closed => Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "attempt to use a closed file",
+            )),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn io_flush_impl() -> VmResult<NativeOutcome> {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn io_flush_impl() -> VmResult<NativeOutcome> {
+    Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -926,7 +1045,9 @@ fn io_open_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
     }
     match opts.open(&path) {
         Ok(f) => {
-            let handle = LuaFileHandle { file: Some(f) };
+            let handle = LuaFileHandle {
+                kind: LuaFileKind::File(f),
+            };
             let ud = LuaUserData {
                 type_name: "FILE*".to_string(),
                 data: Rc::new(RefCell::new(handle)),
@@ -959,6 +1080,34 @@ fn io_open_impl(vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn open_file_for_read(vm: &mut Vm, path: &str) -> VmResult<usize> {
+    match std::fs::File::open(path) {
+        Ok(f) => {
+            let handle = LuaFileHandle {
+                kind: LuaFileKind::File(f),
+            };
+            let ud = LuaUserData {
+                type_name: "FILE*".to_string(),
+                data: Rc::new(RefCell::new(handle)),
+                metatable: vm.file_mt,
+                user_values: Vec::new(),
+            };
+            vm.heap.alloc_userdata(ud).map_err(VmError::from_lua_error)
+        }
+        Err(e) => Err(VmError::runtime(
+            format!("cannot open file '{}' ({})", path, e),
+        )),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn open_file_for_read(_vm: &mut Vm, _path: &str) -> VmResult<usize> {
+    Err(VmError::runtime(
+        "io.lines is not supported on wasm32".to_string(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn io_type_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
     let Some(GcValue::UserData(id)) = args.first().copied() else {
         return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
@@ -971,20 +1120,52 @@ fn io_type_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
         .data
         .borrow()
         .downcast_ref::<LuaFileHandle>()
-        .is_some_and(|h| h.file.is_some());
+        .is_some_and(|h| h.is_open());
     let label = if is_open { "file" } else { "closed file" };
     let sid = vm.heap.alloc_str(label).map_err(VmError::from_lua_error)?;
     Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn io_type_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
-    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+fn io_type_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+    };
+    let ud = vm.heap.get_userdata(id);
+    if ud.type_name != "FILE*" {
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
+    }
+    let is_open = ud.data.borrow().downcast_ref::<LuaFileHandle>().is_some();
+    let label = if is_open { "file" } else { "closed file" };
+    let sid = vm.heap.alloc_str(label).map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_open_file_ud(vm: &Vm, id: usize) -> VmResult<()> {
+    let ud = vm.heap.get_userdata(id);
+    let borrowed = ud.data.borrow();
+    let Some(fh) = borrowed.downcast_ref::<LuaFileHandle>() else {
+        return Err(VmError::runtime("invalid file handle".to_string()));
+    };
+    if !fh.is_open() {
+        return Err(VmError::runtime("attempt to use a closed file".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn check_open_file_ud(vm: &Vm, id: usize) -> VmResult<()> {
+    let ud = vm.heap.get_userdata(id);
+    let borrowed = ud.data.borrow();
+    if borrowed.downcast_ref::<LuaFileHandle>().is_none() {
+        return Err(VmError::runtime("invalid file handle".to_string()));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn file_read_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
-    use std::io::Read;
     let Some(GcValue::UserData(id)) = args.first().copied() else {
         return Err(VmError::runtime(
             "bad argument #1 to 'read' (FILE* expected)".to_string(),
@@ -995,67 +1176,120 @@ fn file_read_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
     let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() else {
         return Err(VmError::runtime("invalid file handle".to_string()));
     };
-    let Some(file) = fh.file.as_mut() else {
-        return Err(VmError::runtime("attempt to use a closed file".to_string()));
-    };
-    let mode_arg = args.get(1).copied().unwrap_or(GcValue::Nil);
-    let mode_str = match mode_arg {
-        GcValue::Nil => "l".to_string(),
-        GcValue::Str(sid) => String::from_utf8_lossy(vm.heap.get_string(sid)).to_string(),
-        GcValue::Int(n) => {
-            let mut buf = vec![0u8; n.max(0) as usize];
-            let got = file.read(&mut buf).unwrap_or(0);
-            if got == 0 && n > 0 {
-                return Ok(NativeOutcome::Return(vec![GcValue::Nil]));
-            }
-            buf.truncate(got);
-            let sid = vm.heap.alloc_string(buf).map_err(VmError::from_lua_error)?;
-            return Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]));
+    match &fh.kind {
+        LuaFileKind::Closed => {
+            return Err(VmError::runtime("attempt to use a closed file".to_string()));
         }
-        _ => "l".to_string(),
-    };
-    let clean = mode_str.trim_start_matches('*');
-    if clean.starts_with('a') {
-        let mut buf = Vec::new();
-        let _ = file.read_to_end(&mut buf);
-        let sid = vm.heap.alloc_string(buf).map_err(VmError::from_lua_error)?;
-        return Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]));
-    }
-    // Line mode ("l" or "L")
-    let keep_nl = clean.starts_with('L');
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    let mut read_any = false;
-    loop {
-        match file.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                read_any = true;
-                if byte[0] == b'\n' {
-                    if keep_nl {
-                        line.push(b'\n');
-                    }
-                    break;
-                }
-                line.push(byte[0]);
-            }
-            Err(_) => break,
+        LuaFileKind::Stdout | LuaFileKind::Stderr => {
+            let msg = vm
+                .heap
+                .alloc_str("cannot read from output stream")
+                .map_err(VmError::from_lua_error)?;
+            return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
         }
+        LuaFileKind::File(_) | LuaFileKind::Stdin(_) => {}
     }
-    if !read_any {
-        Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+
+    let default_fmt = [GcValue::Nil];
+    let fmts = if args.len() > 1 {
+        &args[1..]
     } else {
-        let sid = vm
-            .heap
-            .alloc_string(line)
-            .map_err(VmError::from_lua_error)?;
-        Ok(NativeOutcome::Return(vec![GcValue::Str(sid)]))
+        &default_fmt[..]
+    };
+
+    let mut results = Vec::with_capacity(fmts.len());
+    for &mode_arg in fmts.iter() {
+        let val = match mode_arg {
+            GcValue::Int(n) => {
+                let mut buf = vec![0u8; n.max(0) as usize];
+                let got = fh.read_bytes(&mut buf).unwrap_or(0);
+                if got == 0 && n > 0 {
+                    GcValue::Nil
+                } else {
+                    buf.truncate(got);
+                    let sid = vm.heap.alloc_string(buf).map_err(VmError::from_lua_error)?;
+                    GcValue::Str(sid)
+                }
+            }
+            _ => {
+                let mode_str = match mode_arg {
+                    GcValue::Nil => "l".to_string(),
+                    GcValue::Str(sid) => {
+                        String::from_utf8_lossy(vm.heap.get_string(sid)).to_string()
+                    }
+                    _ => "l".to_string(),
+                };
+                let clean = mode_str.trim_start_matches('*');
+                if clean.starts_with('a') {
+                    let mut buf = Vec::new();
+                    let _ = fh.read_all(&mut buf);
+                    let sid = vm.heap.alloc_string(buf).map_err(VmError::from_lua_error)?;
+                    GcValue::Str(sid)
+                } else {
+                    // Line mode ("l" or "L")
+                    let keep_nl = clean.starts_with('L');
+                    let mut line = Vec::new();
+                    let mut byte = [0u8; 1];
+                    let mut read_any = false;
+                    loop {
+                        match fh.read_bytes(&mut byte) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                read_any = true;
+                                if byte[0] == b'\n' {
+                                    if keep_nl {
+                                        line.push(b'\n');
+                                    }
+                                    break;
+                                }
+                                line.push(byte[0]);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !read_any {
+                        GcValue::Nil
+                    } else {
+                        let sid = vm
+                            .heap
+                            .alloc_string(line)
+                            .map_err(VmError::from_lua_error)?;
+                        GcValue::Str(sid)
+                    }
+                }
+            }
+        };
+        let is_nil = val.is_nil();
+        results.push(val);
+        if is_nil {
+            break;
+        }
     }
+    Ok(NativeOutcome::Return(results))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn file_read_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
-    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+fn file_read_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Err(VmError::runtime(
+            "bad argument #1 to 'read' (FILE* expected)".to_string(),
+        ));
+    };
+    let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
+    let borrowed = data_rc.borrow();
+    let Some(fh) = borrowed.downcast_ref::<LuaFileHandle>() else {
+        return Err(VmError::runtime("invalid file handle".to_string()));
+    };
+    match &fh.kind {
+        LuaFileKind::Stdout | LuaFileKind::Stderr => {
+            let msg = vm
+                .heap
+                .alloc_str("cannot read from output stream")
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+        }
+        LuaFileKind::Stdin => Ok(NativeOutcome::Return(vec![GcValue::Nil])),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1075,24 +1309,92 @@ fn file_write_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
     let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() else {
         return Err(VmError::runtime("invalid file handle".to_string()));
     };
-    let Some(file) = fh.file.as_mut() else {
-        return Err(VmError::runtime("attempt to use a closed file".to_string()));
-    };
-    for p in pieces {
-        if let Err(e) = file.write_all(&p) {
+    match &mut fh.kind {
+        LuaFileKind::Closed => {
+            return Err(VmError::runtime("attempt to use a closed file".to_string()));
+        }
+        LuaFileKind::Stdin(_) => {
             let msg = vm
                 .heap
-                .alloc_str(&e.to_string())
+                .alloc_str("cannot write to stdin")
                 .map_err(VmError::from_lua_error)?;
             return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+        }
+        LuaFileKind::Stdout => {
+            let mut out = std::io::stdout();
+            for p in pieces {
+                if let Err(e) = out.write_all(&p) {
+                    let msg = vm
+                        .heap
+                        .alloc_str(&e.to_string())
+                        .map_err(VmError::from_lua_error)?;
+                    return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+                }
+            }
+        }
+        LuaFileKind::Stderr => {
+            let mut err = std::io::stderr();
+            for p in pieces {
+                if let Err(e) = err.write_all(&p) {
+                    let msg = vm
+                        .heap
+                        .alloc_str(&e.to_string())
+                        .map_err(VmError::from_lua_error)?;
+                    return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+                }
+            }
+        }
+        LuaFileKind::File(file) => {
+            for p in pieces {
+                if let Err(e) = file.write_all(&p) {
+                    let msg = vm
+                        .heap
+                        .alloc_str(&e.to_string())
+                        .map_err(VmError::from_lua_error)?;
+                    return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+                }
+            }
         }
     }
     Ok(NativeOutcome::Return(vec![GcValue::UserData(id)]))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn file_write_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
-    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+fn file_write_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Err(VmError::runtime(
+            "bad argument #1 to 'write' (FILE* expected)".to_string(),
+        ));
+    };
+    let mut pieces = Vec::new();
+    for i in 1..args.len() {
+        pieces.push(check_bytes(vm, args, i, "write")?);
+    }
+    let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
+    let borrowed = data_rc.borrow();
+    let Some(fh) = borrowed.downcast_ref::<LuaFileHandle>() else {
+        return Err(VmError::runtime("invalid file handle".to_string()));
+    };
+    match &fh.kind {
+        LuaFileKind::Stdin => {
+            let msg = vm
+                .heap
+                .alloc_str("cannot write to stdin")
+                .map_err(VmError::from_lua_error)?;
+            return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+        }
+        LuaFileKind::Stdout => {
+            for p in pieces {
+                print!("{}", String::from_utf8_lossy(&p));
+            }
+        }
+        LuaFileKind::Stderr => {
+            for p in pieces {
+                eprint!("{}", String::from_utf8_lossy(&p));
+            }
+        }
+    }
+    Ok(NativeOutcome::Return(vec![GcValue::UserData(id)]))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1103,13 +1405,36 @@ fn file_close_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
     let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
     let mut borrowed = data_rc.borrow_mut();
     if let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() {
-        fh.file = None;
+        let is_std = matches!(
+            fh.kind,
+            LuaFileKind::Stdin(_) | LuaFileKind::Stdout | LuaFileKind::Stderr
+        );
+        if is_std {
+            let msg = vm
+                .heap
+                .alloc_str("cannot close standard file")
+                .map_err(VmError::from_lua_error)?;
+            return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+        }
+        fh.kind = LuaFileKind::Closed;
     }
     Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn file_close_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+fn file_close_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]));
+    };
+    let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
+    let borrowed = data_rc.borrow();
+    if borrowed.downcast_ref::<LuaFileHandle>().is_some() {
+        let msg = vm
+            .heap
+            .alloc_str("cannot close standard file")
+            .map_err(VmError::from_lua_error)?;
+        return Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]));
+    }
     Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
 }
 
@@ -1121,16 +1446,35 @@ fn file_flush_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
     };
     let data_rc = Rc::clone(&vm.heap.get_userdata(id).data);
     let mut borrowed = data_rc.borrow_mut();
-    if let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() {
-        if let Some(f) = fh.file.as_mut() {
-            let _ = f.flush();
+    let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() else {
+        return Err(VmError::runtime("invalid file handle".to_string()));
+    };
+    let res = match &mut fh.kind {
+        LuaFileKind::Closed => {
+            return Err(VmError::runtime("attempt to use a closed file".to_string()));
+        }
+        LuaFileKind::File(f) => f.flush(),
+        LuaFileKind::Stdout => std::io::stdout().flush(),
+        LuaFileKind::Stderr => std::io::stderr().flush(),
+        LuaFileKind::Stdin(_) => Ok(()),
+    };
+    match res {
+        Ok(()) => Ok(NativeOutcome::Return(vec![GcValue::Bool(true)])),
+        Err(e) => {
+            let msg = vm
+                .heap
+                .alloc_str(&e.to_string())
+                .map_err(VmError::from_lua_error)?;
+            Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
         }
     }
-    Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn file_flush_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
+fn file_flush_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    if let Some(GcValue::UserData(id)) = args.first().copied() {
+        check_open_file_ud(vm, id)?;
+    }
     Ok(NativeOutcome::Return(vec![GcValue::Bool(true)]))
 }
 
@@ -1170,34 +1514,138 @@ fn file_seek_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
     let Some(fh) = borrowed.downcast_mut::<LuaFileHandle>() else {
         return Err(VmError::runtime("invalid file handle".to_string()));
     };
-    let Some(file) = fh.file.as_mut() else {
-        return Err(VmError::runtime("attempt to use a closed file".to_string()));
-    };
-    match file.seek(from) {
-        Ok(p) => Ok(NativeOutcome::Return(vec![GcValue::Int(p as i64)])),
-        Err(e) => {
+    match &mut fh.kind {
+        LuaFileKind::Closed => Err(VmError::runtime("attempt to use a closed file".to_string())),
+        LuaFileKind::Stdin(_) | LuaFileKind::Stdout | LuaFileKind::Stderr => {
             let msg = vm
                 .heap
-                .alloc_str(&e.to_string())
+                .alloc_str("cannot seek standard stream")
                 .map_err(VmError::from_lua_error)?;
             Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
         }
+        LuaFileKind::File(file) => match file.seek(from) {
+            Ok(p) => Ok(NativeOutcome::Return(vec![GcValue::Int(p as i64)])),
+            Err(e) => {
+                let msg = vm
+                    .heap
+                    .alloc_str(&e.to_string())
+                    .map_err(VmError::from_lua_error)?;
+                Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
+            }
+        },
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn file_seek_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
-    Ok(NativeOutcome::Return(vec![GcValue::Nil]))
+fn file_seek_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Err(VmError::runtime(
+            "bad argument #1 to 'seek' (FILE* expected)".to_string(),
+        ));
+    };
+    check_open_file_ud(vm, id)?;
+    let msg = vm
+        .heap
+        .alloc_str("cannot seek standard stream")
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Nil, GcValue::Str(msg)]))
 }
 
-fn io_lines_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
-    Err(VmError::runtime(
-        "io.lines: use io.open() and f:read('l')".to_string(),
+fn file_setvbuf_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::UserData(id)) = args.first().copied() else {
+        return Err(VmError::runtime(
+            "bad argument #1 to 'setvbuf' (FILE* expected)".to_string(),
+        ));
+    };
+    check_open_file_ud(vm, id)?;
+    let mode = String::from_utf8_lossy(&check_bytes(vm, args, 1, "setvbuf")?).to_string();
+    match mode.as_str() {
+        "no" | "full" | "line" => Ok(NativeOutcome::Return(vec![GcValue::Bool(true)])),
+        _ => Err(VmError::runtime(
+            format!(
+            "bad argument #2 to 'setvbuf' (invalid option '{}')",
+            mode
+        ),
+        )),
+    }
+}
+
+fn io_lines_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    if args.is_empty() || args[0].is_nil() {
+        let io_k = vm.heap.alloc_str("io").map_err(VmError::from_lua_error)?;
+        let stdin_k = vm
+            .heap
+            .alloc_str("stdin")
+            .map_err(VmError::from_lua_error)?;
+        let stdin_val = match vm.heap.get_table(vm.globals).raw_get(GcValue::Str(io_k)) {
+            GcValue::Table(io_tid) => vm.heap.get_table(io_tid).raw_get(GcValue::Str(stdin_k)),
+            _ => GcValue::Nil,
+        };
+        let GcValue::UserData(ud_id) = stdin_val else {
+            return Err(VmError::runtime(
+                "standard input file is unavailable".to_string(),
+            ));
+        };
+        check_open_file_ud(vm, ud_id)?;
+        let fmt = args.get(1).copied().unwrap_or(GcValue::Nil);
+        let iter_fid = vm
+            .alloc_builtin_closure(
+                BuiltinId::IoLinesIter,
+                vec![GcValue::UserData(ud_id), GcValue::Bool(false), fmt],
+            )
+            .map_err(VmError::from_lua_error)?;
+        return Ok(NativeOutcome::Return(vec![GcValue::Func(iter_fid)]));
+    }
+
+    let path = String::from_utf8_lossy(&check_bytes(vm, args, 0, "lines")?).to_string();
+    let ud_id = open_file_for_read(vm, &path)?;
+    let fmt = args.get(1).copied().unwrap_or(GcValue::Nil);
+    let iter_fid = vm
+        .alloc_builtin_closure(
+            BuiltinId::IoLinesIter,
+            vec![GcValue::UserData(ud_id), GcValue::Bool(true), fmt],
+        )
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(
+        vec![
+        GcValue::Func(iter_fid),
+        GcValue::Nil,
+        GcValue::Nil,
+        GcValue::UserData(ud_id),
+    ],
     ))
 }
 
-fn file_lines_impl(_vm: &mut Vm, _args: &[GcValue]) -> VmResult<NativeOutcome> {
-    Err(VmError::runtime(
-        "file:lines: use f:read('l') in a loop".to_string(),
-    ))
+fn file_lines_impl(vm: &mut Vm, args: &[GcValue]) -> VmResult<NativeOutcome> {
+    let Some(GcValue::UserData(ud_id)) = args.first().copied() else {
+        return Err(VmError::runtime(
+            "bad argument #1 to 'lines' (FILE* expected)".to_string(),
+        ));
+    };
+    check_open_file_ud(vm, ud_id)?;
+    let fmt = args.get(1).copied().unwrap_or(GcValue::Nil);
+    let iter_fid = vm
+        .alloc_builtin_closure(
+            BuiltinId::IoLinesIter,
+            vec![GcValue::UserData(ud_id), GcValue::Bool(false), fmt],
+        )
+        .map_err(VmError::from_lua_error)?;
+    Ok(NativeOutcome::Return(vec![GcValue::Func(iter_fid)]))
+}
+
+fn io_lines_iter_impl(vm: &mut Vm, upvalues: &[GcValue]) -> VmResult<NativeOutcome> {
+    let file_ud = upvalues.first().copied().unwrap_or(GcValue::Nil);
+    let auto_close = matches!(upvalues.get(1), Some(GcValue::Bool(true)));
+    let fmt = upvalues.get(2).copied().unwrap_or(GcValue::Nil);
+    let outcome = file_read_impl(vm, &[file_ud, fmt])?;
+    let is_eof = match &outcome {
+        NativeOutcome::Return0 => true,
+        NativeOutcome::Return1(v) => v.is_nil(),
+        NativeOutcome::Return(vals) => vals.first().map_or(true, |v| v.is_nil()),
+        _ => false,
+    };
+    if is_eof && auto_close {
+        let _ = file_close_impl(vm, &[file_ud]);
+    }
+    Ok(outcome)
 }

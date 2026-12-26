@@ -1,6 +1,6 @@
-//! A pure-Fero, zero-dependency, sandboxed Lua 5.4 bytecode virtual machine
-//! with generic Rust/Fero ↔ Lua type conversions, declarative [`UserData`] bindings,
-//! stackful coroutines, and optional `serde` integration.
+//! A pure-Fero, sandboxed Lua 5.4 bytecode virtual machine with zero default dependencies,
+//! optional native JIT compilation, generic Rust/Fero ↔ Lua type conversions, declarative
+//! [`UserData`] bindings, stackful coroutines, and optional `serde` integration.
 //!
 //! # Highlights
 //!
@@ -186,8 +186,19 @@ impl Table {
         }
     }
 
+    #[inline]
+    pub(crate) fn vm_id(&self) -> u64 {
+        self.token.vm_id
+    }
+
+    #[inline]
+    pub(crate) fn check_vm(&self, lua: &Lua) -> LuaResult<()> {
+        lua.check_handle_vm(self.token.vm_id, "table")
+    }
+
     /// Reads `table[key]` invoking any `__index` metamethod and converting the result to `V`.
     pub fn get<K: IntoLua, V: FromLua>(&self, lua: &mut Lua, key: K) -> LuaResult<V> {
+        self.check_vm(lua)?;
         let kv = key.into_lua(lua)?;
         let gk = lua.value_to_gc(&kv)?;
         let gv = lua
@@ -199,6 +210,7 @@ impl Table {
 
     /// Writes `table[key] = value` invoking any `__newindex` metamethod.
     pub fn set<K: IntoLua, V: IntoLua>(&self, lua: &mut Lua, key: K, value: V) -> LuaResult<()> {
+        self.check_vm(lua)?;
         let kv = key.into_lua(lua)?;
         let vv = value.into_lua(lua)?;
         let gk = lua.value_to_gc(&kv)?;
@@ -209,6 +221,7 @@ impl Table {
 
     /// Reads `table[key]` bypassing metamethods (`rawget`).
     pub fn raw_get<K: IntoLua, V: FromLua>(&self, lua: &mut Lua, key: K) -> LuaResult<V> {
+        self.check_vm(lua)?;
         let kv = key.into_lua(lua)?;
         let gk = lua.value_to_gc(&kv)?;
         let gv = lua.heap.get_table(self.id()).raw_get(gk);
@@ -223,6 +236,7 @@ impl Table {
         key: K,
         value: V,
     ) -> LuaResult<()> {
+        self.check_vm(lua)?;
         let kv = key.into_lua(lua)?;
         let vv = value.into_lua(lua)?;
         let gk = lua.value_to_gc(&kv)?;
@@ -235,12 +249,30 @@ impl Table {
     }
 
     /// Returns the raw Lua sequence border length (`rawlen(table)`).
+    ///
+    /// Returns `0` if this handle belongs to a different [`Lua`] instance.
     pub fn raw_len(&self, lua: &Lua) -> usize {
+        if self.vm_id() != lua.vm_id() {
+            return 0;
+        }
         lua.heap.get_table(self.id()).raw_len()
     }
 
     /// Collects all live `(key, value)` entries in the table converted to `(K, V)`.
+    ///
+    /// # Example
+    ///
+    /// ```fero
+    /// use lua::prelude::*;
+    ///
+    /// let mut lua = Lua::new().unwrap();
+    /// let tbl: Table = lua.eval("{ a = 1, b = 2 }").unwrap();
+    /// let mut entries: Vec<(String, i64)> = tbl.pairs(&mut lua).unwrap();
+    /// entries.sort_by(|a, b| a.0.cmp(&b.0));
+    /// assert_eq!(entries, vec![("a".to_string(), 1), ("b".to_string(), 2)]);
+    /// ```
     pub fn pairs<K: FromLua, V: FromLua>(&self, lua: &mut Lua) -> LuaResult<Vec<(K, V)>> {
+        self.check_vm(lua)?;
         let raw_pairs: Vec<(Value, Value)> = {
             let tbl = lua.heap.get_table(self.id());
             let mut items = Vec::with_capacity(tbl.array.len() + tbl.live_hash);
@@ -265,7 +297,12 @@ impl Table {
     }
 
     /// Returns this table's metatable, if any.
+    ///
+    /// Returns `None` if this handle belongs to a different [`Lua`] instance.
     pub fn metatable(&self, lua: &Lua) -> Option<Table> {
+        if self.vm_id() != lua.vm_id() {
+            return None;
+        }
         lua.heap
             .get_table(self.id())
             .metatable
@@ -274,6 +311,10 @@ impl Table {
 
     /// Sets or clears this table's metatable.
     pub fn set_metatable(&self, lua: &mut Lua, mt: Option<&Table>) -> LuaResult<()> {
+        self.check_vm(lua)?;
+        if let Some(t) = mt {
+            t.check_vm(lua)?;
+        }
         lua.heap.get_table_mut(self.id()).metatable = mt.map(|t| t.id());
         Ok(())
     }
@@ -287,7 +328,7 @@ impl fmt::Debug for Table {
 
 impl PartialEq for Table {
     fn eq(&self, other: &Table) -> bool {
-        self.id() == other.id()
+        self.token.vm_id == other.token.vm_id && self.id() == other.id()
     }
 }
 
@@ -305,12 +346,29 @@ impl Function {
         }
     }
 
+    #[inline]
+    pub(crate) fn check_vm(&self, lua: &Lua) -> LuaResult<()> {
+        lua.check_handle_vm(self.token.vm_id, "function")
+    }
+
     /// Invokes this Lua function with arguments `args` and converts the return values to `R`.
     ///
     /// Pass `()` for zero arguments, a single value for one argument, or a tuple `(a, b, ...)`
     /// for multiple arguments. Uses stack buffers with zero heap allocations for calls with
     /// `<= 8` arguments and return values.
+    ///
+    /// # Example
+    ///
+    /// ```fero
+    /// use lua::prelude::*;
+    ///
+    /// let mut lua = Lua::new().unwrap();
+    /// let divmod: Function = lua.eval("function(a, b) return a // b, a % b end").unwrap();
+    /// let (q, r): (i64, i64) = divmod.call(&mut lua, (17, 5)).unwrap();
+    /// assert_eq!((q, r), (3, 2));
+    /// ```
     pub fn call<A: IntoLuaMulti, R: FromLuaMulti>(&self, lua: &mut Lua, args: A) -> LuaResult<R> {
+        self.check_vm(lua)?;
         let mut arg_mv = MultiValue::new();
         args.push_into_multi(lua, &mut arg_mv)?;
         let n = arg_mv.len();
@@ -344,7 +402,7 @@ impl fmt::Debug for Function {
 
 impl PartialEq for Function {
     fn eq(&self, other: &Function) -> bool {
-        self.id() == other.id()
+        self.token.vm_id == other.token.vm_id && self.id() == other.id()
     }
 }
 
@@ -362,10 +420,21 @@ impl Thread {
         }
     }
 
+    #[inline]
+    pub(crate) fn vm_id(&self) -> u64 {
+        self.token.vm_id
+    }
+
+    #[inline]
+    pub(crate) fn check_vm(&self, lua: &Lua) -> LuaResult<()> {
+        lua.check_handle_vm(self.token.vm_id, "thread")
+    }
+
     /// Resumes this coroutine with `args`, returning the yielded or final return values as `R`.
     ///
     /// Returns `Err` if the coroutine raises an uncaught Lua error or cannot be resumed.
     pub fn resume<A: IntoLuaMulti, R: FromLuaMulti>(&self, lua: &mut Lua, args: A) -> LuaResult<R> {
+        self.check_vm(lua)?;
         let mut arg_mv = MultiValue::new();
         args.push_into_multi(lua, &mut arg_mv)?;
         let n = arg_mv.len();
@@ -402,12 +471,18 @@ impl Thread {
     }
 
     /// Returns the coroutine status (`"suspended"`, `"running"`, `"normal"`, or `"dead"`).
+    ///
+    /// Returns `"dead"` if this handle belongs to a different [`Lua`] instance.
     pub fn status(&self, lua: &Lua) -> &'static str {
+        if self.vm_id() != lua.vm_id() {
+            return "dead";
+        }
         lua.heap.get_thread(self.id()).status_str()
     }
 
     /// Closes this coroutine, running any active `<close>` handlers.
     pub fn close(&self, lua: &mut Lua) -> LuaResult<()> {
+        self.check_vm(lua)?;
         let (ok, err_opt) = lua
             .close_coroutine(self.id())
             .map_err(|ve| lua.attach_traceback(ve))?;
@@ -436,7 +511,7 @@ impl fmt::Debug for Thread {
 
 impl PartialEq for Thread {
     fn eq(&self, other: &Thread) -> bool {
-        self.id() == other.id()
+        self.token.vm_id == other.token.vm_id && self.id() == other.id()
     }
 }
 
@@ -453,6 +528,16 @@ impl AnyUserData {
             _ => unreachable!(),
         }
     }
+
+    #[inline]
+    pub(crate) fn vm_id(&self) -> u64 {
+        self.token.vm_id
+    }
+
+    #[inline]
+    pub(crate) fn check_vm(&self, lua: &Lua) -> LuaResult<()> {
+        lua.check_handle_vm(self.token.vm_id, "userdata")
+    }
 }
 
 impl fmt::Debug for AnyUserData {
@@ -463,7 +548,7 @@ impl fmt::Debug for AnyUserData {
 
 impl PartialEq for AnyUserData {
     fn eq(&self, other: &AnyUserData) -> bool {
-        self.id() == other.id()
+        self.token.vm_id == other.token.vm_id && self.id() == other.id()
     }
 }
 
@@ -674,6 +759,25 @@ impl fmt::Display for Value {
 }
 
 impl Lua {
+    #[inline]
+    pub(crate) fn vm_id(&self) -> u64 {
+        self.heap.vm_id
+    }
+
+    #[inline]
+    pub(crate) fn check_handle_vm(&self, token_vm_id: u64, kind: &'static str) -> LuaResult<()> {
+        if token_vm_id == self.heap.vm_id {
+            Ok(())
+        } else {
+            Err(LuaError::runtime(
+                format!(
+                "{} handle belongs to a different Lua VM",
+                kind
+            ),
+            ))
+        }
+    }
+
     pub(crate) fn root_table(&self, id: usize) -> Table {
         Table {
             token: RootRegistry::pin(&self.heap.host_roots, GcValue::Table(id)),
@@ -722,10 +826,22 @@ impl Lua {
                 let id = self.heap.alloc_bytes(bytes)?;
                 Ok(GcValue::Str(id))
             }
-            Value::Table(t) => Ok(GcValue::Table(t.id())),
-            Value::Function(f) => Ok(GcValue::Func(f.id())),
-            Value::Thread(th) => Ok(GcValue::Thread(th.id())),
-            Value::UserData(ud) => Ok(GcValue::UserData(ud.id())),
+            Value::Table(t) => {
+                t.check_vm(self)?;
+                Ok(GcValue::Table(t.id()))
+            }
+            Value::Function(f) => {
+                f.check_vm(self)?;
+                Ok(GcValue::Func(f.id()))
+            }
+            Value::Thread(th) => {
+                th.check_vm(self)?;
+                Ok(GcValue::Thread(th.id()))
+            }
+            Value::UserData(ud) => {
+                ud.check_vm(self)?;
+                Ok(GcValue::UserData(ud.id()))
+            }
         }
     }
 
@@ -856,7 +972,26 @@ impl Lua {
 
     /// Compiles a Lua 5.4 source chunk with an isolated custom `_ENV` table (ideal for
     /// per-mod sandboxing and hot-reloading).
+    ///
+    /// # Example
+    ///
+    /// ```fero
+    /// use lua::prelude::*;
+    ///
+    /// let mut lua = Lua::new().unwrap();
+    /// let env = lua.create_table().unwrap();
+    /// env.set(&mut lua, "bonus", 10).unwrap();
+    ///
+    /// let chunk = lua
+    ///     .load_with_env("score = bonus + 5; return score", "mod.lua", &env)
+    ///     .unwrap();
+    /// let res: i64 = chunk.call(&mut lua, ()).unwrap();
+    /// assert_eq!(res, 15);
+    /// assert_eq!(env.get::<_, i64>(&mut lua, "score").unwrap(), 15);
+    /// assert_eq!(lua.get_global::<Option<i64>>("score").unwrap(), None);
+    /// ```
     pub fn load_with_env(&mut self, source: &str, name: &str, env: &Table) -> LuaResult<Function> {
+        env.check_vm(self)?;
         let fid = self.load_chunk(source.as_bytes(), name, Some(GcValue::Table(env.id())))?;
         Ok(self.root_func(fid))
     }
@@ -928,6 +1063,19 @@ impl Lua {
     ///
     /// Arguments are automatically unpacked via `A: FromLuaMulti` and return values converted
     /// via `R: IntoLuaMulti`.
+    ///
+    /// # Example
+    ///
+    /// ```fero
+    /// use lua::prelude::*;
+    ///
+    /// let mut lua = Lua::new().unwrap();
+    /// let clamp = lua
+    ///     .create_function(|_, (x, lo, hi): (i64, i64, i64)| Ok(x.clamp(lo, hi)))
+    ///     .unwrap();
+    /// let v: i64 = clamp.call(&mut lua, (150, 0, 100)).unwrap();
+    /// assert_eq!(v, 100);
+    /// ```
     pub fn create_function<A, R, F>(&mut self, mut f: F) -> LuaResult<Function>
     where
         A: FromLuaMulti,
@@ -958,6 +1106,7 @@ impl Lua {
 
     /// Creates a new suspended Lua coroutine backed by `func`.
     pub fn create_thread(&mut self, func: &Function) -> LuaResult<Thread> {
+        func.check_vm(self)?;
         let th = LuaThread::new_coroutine(func.id());
         let tid = self.heap.alloc_thread(th)?;
         Ok(self.root_thread(tid))
@@ -979,12 +1128,59 @@ impl Lua {
 
     /// Serializes any `serde::Serialize` value into a Lua [`Value`] (tables, arrays, numbers,
     /// strings, booleans, and `nil`).
+    ///
+    /// # Example
+    ///
+    /// ```fero
+    /// use lua::prelude::*;
+    /// use serde::{Deserialize, Serialize};
+    ///
+    /// #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    /// struct Window {
+    ///     width: u32,
+    ///     height: u32,
+    /// }
+    ///
+    /// let mut lua = Lua::new().unwrap();
+    /// let val = lua
+    ///     .to_value(&Window {
+    ///         width: 1280,
+    ///         height: 720,
+    ///     })
+    ///     .unwrap();
+    /// lua.set_global("win", val).unwrap();
+    /// assert_eq!(lua.eval::<u32>("win.width").unwrap(), 1280);
+    /// ```
     #[cfg(feature = "serde")]
     pub fn to_value<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> LuaResult<Value> {
         crate::serde_bridge::to_value(self, value)
     }
 
     /// Deserializes a Lua value (or [`Table`]) into any `serde::de::DeserializeOwned` type.
+    ///
+    /// # Example
+    ///
+    /// ```fero
+    /// use lua::prelude::*;
+    /// use serde::{Deserialize, Serialize};
+    ///
+    /// #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    /// struct Window {
+    ///     width: u32,
+    ///     height: u32,
+    /// }
+    ///
+    /// let mut lua = Lua::new().unwrap();
+    /// let tbl: Table = lua.eval("{ width = 1920, height = 1080 }").unwrap();
+    /// let win: Window = lua.from_value(tbl).unwrap();
+    /// assert_eq!(
+    ///     win,
+    ///     Window {
+    ///         width: 1920,
+    ///         height: 1080,
+    ///     }
+    /// );
+    /// ```
     #[cfg(feature = "serde")]
     pub fn from_value<T: serde::de::DeserializeOwned, V: IntoLua>(
         &mut self,

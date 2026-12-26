@@ -1,0 +1,85 @@
+//! Example demonstrating typed Fero ↔ Lua configuration round-tripping using
+//! the optional `serde` feature (`Lua::to_value` / `Lua::from_value`).
+
+#[cfg(feature = "serde")]
+use std::collections::BTreeMap;
+
+#[cfg(feature = "serde")]
+use lua::prelude::*;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "serde")]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+enum Difficulty {
+    Easy,
+    Custom { enemy_hp: f64, loot_rate: f64 },
+}
+
+#[cfg(feature = "serde")]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct GameSettings {
+    title: String,
+    width: u32,
+    height: u32,
+    vsync: bool,
+    enabled_mods: Vec<String>,
+    keybinds: BTreeMap<String, String>,
+    difficulty: Difficulty,
+}
+
+#[cfg(feature = "serde")]
+fn main() -> LuaResult<()> {
+    let mut lua = Lua::new()?;
+
+    let mut keybinds = BTreeMap::new();
+    keybinds.insert("jump".to_string(), "Space".to_string());
+    keybinds.insert("pause".to_string(), "Escape".to_string());
+
+    let initial = GameSettings {
+        title: "Starfall".to_string(),
+        width: 1280,
+        height: 720,
+        vsync: true,
+        enabled_mods: vec!["hd_textures".to_string()],
+        keybinds,
+        difficulty: Difficulty::Easy,
+    };
+
+    // Serialize Fero struct into a Lua table global
+    let val = lua.to_value(&initial)?;
+    lua.set_global("settings", val)?;
+
+    // Allow a Lua configuration script to override fields naturally
+    lua.exec(
+        r#"
+        settings.width = 1920
+        settings.height = 1080
+        settings.enabled_mods[#settings.enabled_mods + 1] = "hardcore_ai"
+        settings.keybinds.dash = "Shift"
+        settings.difficulty = { Custom = { enemy_hp = 1.5, loot_rate = 2.0 } }
+        "#,
+    )?;
+
+    // Deserialize the mutated Lua table back into a strongly typed Fero struct
+    let tbl: Table = lua.get_global("settings")?;
+    let updated: GameSettings = lua.from_value(tbl)?;
+    println!("Updated settings: {:?}", updated);
+    assert_eq!(updated.width, 1920);
+    assert_eq!(updated.height, 1080);
+    assert_eq!(updated.enabled_mods.len(), 2);
+    assert_eq!(
+        updated.difficulty,
+        Difficulty::Custom {
+            enemy_hp: 1.5,
+            loot_rate: 2.0,
+        }
+    );
+
+    Ok(())
+}
+
+#[cfg(not(feature = "serde"))]
+fn main() {
+    println!("Run this example with `--features serde`: fero run --example serde_config --features serde");
+}

@@ -344,8 +344,10 @@ pub(crate) enum Op {
 #[derive(Clone, Debug)]
 pub(crate) struct Proto {
     /// Monotonic unique ID for JIT specialization cache keying (prevents ABA pointer reuse).
+    #[cfg(feature = "jit")]
     pub(crate) id: u64,
     /// Set once the JIT determines this prototype uses interpreter-only features.
+    #[cfg(feature = "jit")]
     pub(crate) jit_blacklisted: std::cell::Cell<bool>,
     pub(crate) source: String,
     pub(crate) name: String,

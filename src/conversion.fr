@@ -209,13 +209,27 @@ pub trait FromLuaMulti: Sized {
 // ============================================================================
 
 impl IntoLua for Value {
-    fn into_lua(self, _lua: &mut Lua) -> LuaResult<Value> {
+    fn into_lua(self, lua: &mut Lua) -> LuaResult<Value> {
+        match &self {
+            Value::Table(t) => t.check_vm(lua)?,
+            Value::Function(f) => f.check_vm(lua)?,
+            Value::Thread(th) => th.check_vm(lua)?,
+            Value::UserData(ud) => ud.check_vm(lua)?,
+            _ => {}
+        }
         Ok(self)
     }
 }
 
 impl FromLua for Value {
-    fn from_lua(value: Value, _lua: &mut Lua) -> LuaResult<Value> {
+    fn from_lua(value: Value, lua: &mut Lua) -> LuaResult<Value> {
+        match &value {
+            Value::Table(t) => t.check_vm(lua)?,
+            Value::Function(f) => f.check_vm(lua)?,
+            Value::Thread(th) => th.check_vm(lua)?,
+            Value::UserData(ud) => ud.check_vm(lua)?,
+            _ => {}
+        }
         Ok(value)
     }
 }
@@ -528,84 +542,104 @@ impl FromLua for LuaBytes {
 }
 
 impl IntoLua for Table {
-    fn into_lua(self, _lua: &mut Lua) -> LuaResult<Value> {
+    fn into_lua(self, lua: &mut Lua) -> LuaResult<Value> {
+        self.check_vm(lua)?;
         Ok(Value::Table(self))
     }
 }
 
 impl IntoLua for &Table {
-    fn into_lua(self, _lua: &mut Lua) -> LuaResult<Value> {
+    fn into_lua(self, lua: &mut Lua) -> LuaResult<Value> {
+        self.check_vm(lua)?;
         Ok(Value::Table(self.clone()))
     }
 }
 
 impl FromLua for Table {
-    fn from_lua(value: Value, _lua: &mut Lua) -> LuaResult<Table> {
+    fn from_lua(value: Value, lua: &mut Lua) -> LuaResult<Table> {
         match value {
-            Value::Table(t) => Ok(t),
+            Value::Table(t) => {
+                t.check_vm(lua)?;
+                Ok(t)
+            }
             other => Err(LuaError::type_error("table", other.type_name())),
         }
     }
 }
 
 impl IntoLua for Function {
-    fn into_lua(self, _lua: &mut Lua) -> LuaResult<Value> {
+    fn into_lua(self, lua: &mut Lua) -> LuaResult<Value> {
+        self.check_vm(lua)?;
         Ok(Value::Function(self))
     }
 }
 
 impl IntoLua for &Function {
-    fn into_lua(self, _lua: &mut Lua) -> LuaResult<Value> {
+    fn into_lua(self, lua: &mut Lua) -> LuaResult<Value> {
+        self.check_vm(lua)?;
         Ok(Value::Function(self.clone()))
     }
 }
 
 impl FromLua for Function {
-    fn from_lua(value: Value, _lua: &mut Lua) -> LuaResult<Function> {
+    fn from_lua(value: Value, lua: &mut Lua) -> LuaResult<Function> {
         match value {
-            Value::Function(f) => Ok(f),
+            Value::Function(f) => {
+                f.check_vm(lua)?;
+                Ok(f)
+            }
             other => Err(LuaError::type_error("function", other.type_name())),
         }
     }
 }
 
 impl IntoLua for Thread {
-    fn into_lua(self, _lua: &mut Lua) -> LuaResult<Value> {
+    fn into_lua(self, lua: &mut Lua) -> LuaResult<Value> {
+        self.check_vm(lua)?;
         Ok(Value::Thread(self))
     }
 }
 
 impl IntoLua for &Thread {
-    fn into_lua(self, _lua: &mut Lua) -> LuaResult<Value> {
+    fn into_lua(self, lua: &mut Lua) -> LuaResult<Value> {
+        self.check_vm(lua)?;
         Ok(Value::Thread(self.clone()))
     }
 }
 
 impl FromLua for Thread {
-    fn from_lua(value: Value, _lua: &mut Lua) -> LuaResult<Thread> {
+    fn from_lua(value: Value, lua: &mut Lua) -> LuaResult<Thread> {
         match value {
-            Value::Thread(t) => Ok(t),
+            Value::Thread(t) => {
+                t.check_vm(lua)?;
+                Ok(t)
+            }
             other => Err(LuaError::type_error("thread", other.type_name())),
         }
     }
 }
 
 impl IntoLua for AnyUserData {
-    fn into_lua(self, _lua: &mut Lua) -> LuaResult<Value> {
+    fn into_lua(self, lua: &mut Lua) -> LuaResult<Value> {
+        self.check_vm(lua)?;
         Ok(Value::UserData(self))
     }
 }
 
 impl IntoLua for &AnyUserData {
-    fn into_lua(self, _lua: &mut Lua) -> LuaResult<Value> {
+    fn into_lua(self, lua: &mut Lua) -> LuaResult<Value> {
+        self.check_vm(lua)?;
         Ok(Value::UserData(self.clone()))
     }
 }
 
 impl FromLua for AnyUserData {
-    fn from_lua(value: Value, _lua: &mut Lua) -> LuaResult<AnyUserData> {
+    fn from_lua(value: Value, lua: &mut Lua) -> LuaResult<AnyUserData> {
         match value {
-            Value::UserData(u) => Ok(u),
+            Value::UserData(u) => {
+                u.check_vm(lua)?;
+                Ok(u)
+            }
             other => Err(LuaError::type_error("userdata", other.type_name())),
         }
     }
